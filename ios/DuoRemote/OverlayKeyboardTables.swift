@@ -82,8 +82,11 @@ enum OverlayKeyboardTables {
     ]
 
     /// JIS 配列（半角/全角、^、¥、@、:、ろ、無変換、変換を持つ）
+    /// 段のずれは実物の JIS キーボードに合わせる（Q の段は 1.5、A の段は 1.75、Z の段は 2.25 ずれる）。
+    /// BS は US と同じく2段目の右端に置く（実物では数字の段の右端だが、Esc と半/全を数字の段に収めるため）。
     static let jis: [[OverlayKey]] = [
         [
+            OverlayKey(label: "Esc", sc: 0x01),
             OverlayKey(label: "半/全", sc: 0x29),
             OverlayKey(label: "1", shiftLabel: "!", sc: 0x02, fn: OverlayFnKey(label: "F1", sc: 0x3B)),
             OverlayKey(label: "2", shiftLabel: "\"", sc: 0x03, fn: OverlayFnKey(label: "F2", sc: 0x3C)),
@@ -98,10 +101,8 @@ enum OverlayKeyboardTables {
             OverlayKey(label: "-", shiftLabel: "=", sc: 0x0C, fn: OverlayFnKey(label: "F11", sc: 0x57)),
             OverlayKey(label: "^", shiftLabel: "~", sc: 0x0D, fn: OverlayFnKey(label: "F12", sc: 0x58)),
             OverlayKey(label: "¥", shiftLabel: "|", sc: 0x7D, fn: OverlayFnKey(label: "Ins", sc: 0xE052)),
-            OverlayKey(label: "BS", sc: 0x0E, fn: OverlayFnKey(label: "Del", sc: 0xE053)),
         ],
         [
-            OverlayKey(label: "Esc", sc: 0x01, width: 1.5),
             OverlayKey(label: "Tab", sc: 0x0F, width: 1.5),
             OverlayKey(label: "Q", sc: 0x10),
             OverlayKey(label: "W", sc: 0x11),
@@ -115,6 +116,7 @@ enum OverlayKeyboardTables {
             OverlayKey(label: "P", sc: 0x19, fn: OverlayFnKey(label: "PrtSc", sc: 0xE037)),
             OverlayKey(label: "@", shiftLabel: "`", sc: 0x1A, fn: OverlayFnKey(label: "↑", sc: 0xE048)),
             OverlayKey(label: "[", shiftLabel: "{", sc: 0x1B),
+            OverlayKey(label: "BS", sc: 0x0E, width: 1.5, fn: OverlayFnKey(label: "Del", sc: 0xE053)),
         ],
         [
             OverlayKey(label: "Ctrl", sc: 0x1D, width: 1.75, modifier: .ctrl),
@@ -133,7 +135,7 @@ enum OverlayKeyboardTables {
             OverlayKey(label: "Enter", sc: 0x1C, width: 1.25),
         ],
         [
-            OverlayKey(label: "Shift", sc: 0x2A, width: 1.75, modifier: .shift),
+            OverlayKey(label: "Shift", sc: 0x2A, width: 2.25, modifier: .shift),
             OverlayKey(label: "Z", sc: 0x2C),
             OverlayKey(label: "X", sc: 0x2D),
             OverlayKey(label: "C", sc: 0x2E),
@@ -145,8 +147,7 @@ enum OverlayKeyboardTables {
             OverlayKey(label: ".", shiftLabel: ">", sc: 0x34, fn: OverlayFnKey(label: "PgDn", sc: 0xE051)),
             OverlayKey(label: "/", shiftLabel: "?", sc: 0x35, fn: OverlayFnKey(label: "↓", sc: 0xE050)),
             OverlayKey(label: "\\", shiftLabel: "_", sc: 0x73),
-            OverlayKey(label: "Shift", sc: 0x36, width: 1.25, modifier: .shift),
-            OverlayKey(label: "Fn", sc: nil, modifier: .fn),
+            OverlayKey(label: "Shift", sc: 0x36, width: 1.75, modifier: .shift),
         ],
         [
             OverlayKey(label: "Fn", sc: nil, width: 1.5, modifier: .fn),
