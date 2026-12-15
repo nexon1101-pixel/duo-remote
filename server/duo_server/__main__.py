@@ -11,7 +11,7 @@ from pathlib import Path
 
 from websockets.asyncio.server import serve
 
-from . import __version__, files, localctl
+from . import __version__, files, localctl, watchdog
 from .audio import AudioStream
 from .capture import (
     FfmpegStream, build_ffmpeg_cmd, capture_target, detect_encoder, detect_hevc, detect_window_capture,
@@ -132,6 +132,8 @@ async def run(args: argparse.Namespace) -> None:
     handler = make_handler(
         settings, backend, stream_factory, audio_factory, udp, pad_factory=gamepad.create_pad, pad_probe=pad_probe,
     )
+    # 回りっぱなしの事故をログで捕まえる見張り（watchdog.py）
+    watchdog.start(asyncio.get_running_loop())
     # 仮想ディスプレイのドライバーが入っているかを、先に調べておく（調べるのに1秒ほどかかる）
     virtual = await asyncio.to_thread(backend.virtual_available)
     if virtual and await asyncio.to_thread(backend.virtual_cleanup_leftover):
