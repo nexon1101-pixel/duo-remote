@@ -19,6 +19,7 @@
               {"cmd": "mode", "mode": "window", "id": 123} / {"cmd": "mode", "mode": "screen"}
               {"cmd": "quality", "max_height": 0, "fps": 15, "bitrate": 8000}（0 は元の大きさ）
               {"cmd": "clip"} / {"cmd": "clipset", "s": "貼る文字"} / {"cmd": "ping"} / {"cmd": "info"}
+              {"cmd": "takeover"}（視聴に回されたとき、操作を引き継ぐ）
               {"cmd": "peek", "x": 0.5, "y": 0.5}  （入力欄を全選択＋コピーして中身を読み、クリップボードは元に戻す）
               {"cmd": "send", "path": "/tmp/a.txt"}（PC の Downloads\\DuoRemote へ送る。to_clipboard も可）
               {"cmd": "pull", "dir": "/tmp"}（PC のクリップボードのファイル／画像を受け取る。文字なら文字で返す）
@@ -530,6 +531,13 @@ class DuoClient:
             await self._send({"t": "ping", "n": n})
             msg = await self._wait_for("pong", timeout=10)
             return {"n": msg.get("n")}
+        if name == "takeover":
+            # 視聴に回された接続が、操作を引き継ぐ。サーバーは {"t": "role"} で結果を返す
+            if self.role == "control":
+                return {"role": self.role}
+            await self._send({"t": "takeover"})
+            msg = await self._wait_for("role", timeout=10)
+            return {"role": msg.get("role")}
         if name == "info":
             return {
                 "role": self.role, "welcome": self.welcome,

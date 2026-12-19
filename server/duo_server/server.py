@@ -26,6 +26,9 @@ from .virtual_display import VirtualDisplayError, clamp_scale, monitor_of
 log = logging.getLogger(__name__)
 
 HELLO_TIMEOUT_SEC = 5
+# 切断や引き継ぎの前に出す知らせの送信を待つ上限（秒）。相手が受け取らない接続では
+# 送信が終わらないことがあり、知らせに引っかかって後片付け自体が止まるのを防ぐ
+NOTICE_SEND_TIMEOUT_SEC = 5
 IME_POLL_SEC = 0.5
 # pad を反映する間隔の下限（秒）。1秒に120回まで。超えた分は、最後の状態だけ反映する
 PAD_MIN_INTERVAL_SEC = 1 / gamepad.MAX_PAD_PER_SEC
@@ -339,6 +342,18 @@ class Session:
 
     async def send(self, obj: dict[str, Any]) -> None:
         await self.ws.send(protocol.dumps(obj))
+
+    async def send_notice(self, message: str) -> None:
+        """切断や引き継ぎの前に出す知らせ。届かなくても、呼び出し側の後片付けは止めない。
+
+        相手が受け取らなくなった接続では送信が終わらないことがあるため、待ち時間に
+        上限を付ける。失敗は静かに捨てる（知らせ自体が目的ではないため）。"""
+        try:
+            await asyncio.wait_for(
+                self.send({"t": "notice", "message": message}), NOTICE_SEND_TIMEOUT_SEC
+            )
+        except Exception:
+            pass
 
     # --- 映像
 
@@ -1478,10 +1493,7 @@ def make_handler(
         if old is not None:
             old.taken_over = True
             old.taken_over_same_device = same_device
-            try:
-                await old.send({"t": "notice", "message": "同じ端末がつなぎ直しました" if same_device else "別の端末が操作を引き継ぎました"})
-            except ConnectionClosed:
-                pass
+            await old.send_notice("同じ端末がつなぎ直しました" if same_device else "別の端末が操作を引き継ぎました")
             # 閉じるのは裏で行う（この接続の応答を待たせないため）
             task = asyncio.create_task(_close_quietly(old.ws, 1000, "同じ端末がつなぎ直しました" if same_device else "別の端末が操作を引き継ぎました"))
             background.add(task)
@@ -1602,18 +1614,12 @@ def make_handler(
                             ],
                             COLOR_TAKEOVER,
                         )
-                        try:
-                            await session.send({"t": "notice", "message": "操作がないため、タイムアウトで切断します"})
-                        except Exception:
-                            pass
+                        await session.send_notice("操作がないため、タイムアウトで切断します")
                         await ws.close(code=1000, reason="idle timeout")
                         return
                     if timeout > 120 and idle >= timeout - 60 and not session._idle_warned:
                         session._idle_warned = True
-                        try:
-                            await session.send({"t": "notice", "message": "あと約1分、操作がなければタイムアウトで切断します"})
-                        except Exception:
-                            pass
+                        await session.send_notice("あと約1分、操作がなければタイムアウトで切断します")
 
             session.start_video()
             tasks = [
@@ -1685,10 +1691,7 @@ def make_handler(
         """つながっている接続を全部切る（PC 側の強制切断）。操作側の後片付けは、各接続の終了処理が行う。"""
         targets = list(sessions)
         for s in targets:
-            try:
-                await s.send({"t": "notice", "message": "PC側から切断されました"})
-            except ConnectionClosed:
-                pass
+            await s.send_notice("PC側から切断されました")
             task = asyncio.create_task(_close_quietly(s.ws, 1000, "PC側から切断されました"))
             background.add(task)
             task.add_done_callback(background.discard)

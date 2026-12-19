@@ -279,3 +279,16 @@ def test_add_profile_make_default(tmp_path):
     out = add_profile(str(cfg), "main-pc", "100.0.0.1", None, "t", True)
     assert out["default"] is True
     assert load_config(str(cfg))["default"] == "main-pc"
+
+
+def test_takeover_sends_takeover_and_reports_new_role():
+    client, sent = make_client({"role": {"t": "role", "role": "control"}})
+    client.role = "view"
+    assert run(client, {"cmd": "takeover"}) == {"role": "control"}
+    assert sent == [{"t": "takeover"}]
+
+
+def test_takeover_when_already_control_sends_nothing():
+    client, sent = make_client()
+    assert run(client, {"cmd": "takeover"}) == {"role": "control"}
+    assert sent == []

@@ -869,3 +869,28 @@ def test_is_blank_bgra():
 
     assert is_blank_bgra(bytes(4 * 100))
     assert not is_blank_bgra(bytes([30, 30, 30, 255]) * 100)
+
+
+def test_send_notice_does_not_hang_when_send_never_completes(monkeypatch):
+    """送信が終わらない接続への知らせで、呼び出し側が止まらないこと。
+
+    2026-12-19 の障害: 操作の枠を掴んだままの接続への知らせ送信が終わらず、
+    無操作タイムアウトも PC 側の強制切断も、その送信に引っかかって動けなかった。"""
+    monkeypatch.setattr(server_mod, "NOTICE_SEND_TIMEOUT_SEC", 0.2)
+
+    class HangingWs:
+        async def send(self, data):
+            await asyncio.sleep(3600)
+
+    class FailingWs:
+        async def send(self, data):
+            raise ConnectionClosed(None, None)
+
+    async def body():
+        backend = NullInput((1920, 1080))
+        factory = lambda *a: FakeStream()  # noqa: E731
+        for ws in (HangingWs(), FailingWs()):
+            session = Session(ws, Settings(token=TOKEN), backend, factory)
+            await asyncio.wait_for(session.send_notice("テスト"), 5)
+
+    asyncio.run(body())
