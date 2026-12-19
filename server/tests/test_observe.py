@@ -74,7 +74,7 @@ def test_format_snapshot_lines():
         Node(tag="e2", depth=1, control_type="Button", name="閉じる", rect=(760, 0, 40, 30)),
         Node(tag="e3", depth=1, control_type="Edit", name="", rect=(0, 30, 800, 570), value="本文\nつづき"),
     ]
-    text = observe.format_snapshot("メモ帳", nodes, truncated=False)
+    text = observe.format_snapshot("メモ帳", nodes, truncated=None)
     lines = text.splitlines()
     assert lines[0] == "# window: メモ帳 (3 elements)"
     assert lines[1] == 'e1 Window "メモ帳" [0,0 800x600]'
@@ -83,8 +83,8 @@ def test_format_snapshot_lines():
 
 
 def test_format_snapshot_truncated_note():
-    text = observe.format_snapshot("x", [], truncated=True)
-    assert "truncated" in text
+    assert "element cap" in observe.format_snapshot("x", [], truncated="elements")
+    assert "depth cap" in observe.format_snapshot("x", [], truncated="depth")
 
 
 # --- fence の照合（純粋な関数）

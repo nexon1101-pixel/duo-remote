@@ -70,7 +70,7 @@ class Snapshot:
     title: str
     text: str
     records: dict[str, Record] = field(default_factory=dict)
-    truncated: bool = False
+    truncated: bool = False  # 上限で打ち切ったか（理由は文章の末尾に出る）
 
 
 def _short(text: str | None, limit: int) -> str:
@@ -81,8 +81,8 @@ def _short(text: str | None, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def format_snapshot(title: str, nodes: list[Node], truncated: bool) -> str:
-    """部品の並びを、タグ付きの文章にする。"""
+def format_snapshot(title: str, nodes: list[Node], truncated: str | None) -> str:
+    """部品の並びを、タグ付きの文章にする。truncated は、打ち切りの理由（"elements" か "depth"）。"""
     lines = [f"# window: {_short(title, 120) or '(no title)'} ({len(nodes)} elements)"]
     for n in nodes:
         x, y, w, h = n.rect
@@ -92,8 +92,10 @@ def format_snapshot(title: str, nodes: list[Node], truncated: bool) -> str:
         if n.offscreen:
             line += " (offscreen)"
         lines.append(line)
-    if truncated:
-        lines.append(f"# truncated at {MAX_ELEMENTS} elements / depth {MAX_DEPTH}")
+    if truncated == "elements":
+        lines.append(f"# truncated: element cap ({MAX_ELEMENTS})")
+    elif truncated == "depth":
+        lines.append(f"# truncated: depth cap ({MAX_DEPTH}) below some elements")
     return "\n".join(lines)
 
 
@@ -200,13 +202,13 @@ def take_snapshot(max_depth: int = MAX_DEPTH, max_elements: int = MAX_ELEMENTS) 
 
         nodes: list[Node] = []
         records: dict[str, Record] = {}
-        truncated = False
+        truncated: str | None = None
         counter = 0
 
         def visit(element: Any, depth: int) -> None:
             nonlocal truncated, counter
             if len(nodes) >= max_elements:
-                truncated = True
+                truncated = "elements"
                 return
             read = _read(element)
             if read is None:
@@ -225,7 +227,7 @@ def take_snapshot(max_depth: int = MAX_DEPTH, max_elements: int = MAX_ELEMENTS) 
             )
             if depth >= max_depth:
                 if _children(walker, element):
-                    truncated = True
+                    truncated = truncated or "depth"
                 return
             for kid in _children(walker, element):
                 visit(kid, depth + 1)
@@ -233,7 +235,7 @@ def take_snapshot(max_depth: int = MAX_DEPTH, max_elements: int = MAX_ELEMENTS) 
         visit(root, 0)
         title = nodes[0].name if nodes else ""
         text = format_snapshot(title, nodes, truncated)
-        return Snapshot(title=title, text=text, records=records, truncated=truncated)
+        return Snapshot(title=title, text=text, records=records, truncated=bool(truncated))
     except ObserveError:
         raise
     except Exception as e:
