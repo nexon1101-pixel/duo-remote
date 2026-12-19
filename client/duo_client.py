@@ -19,6 +19,8 @@
               {"cmd": "mode", "mode": "window", "id": 123} / {"cmd": "mode", "mode": "screen"}
               {"cmd": "quality", "max_height": 0, "fps": 15, "bitrate": 8000}（0 は元の大きさ）
               {"cmd": "clip"} / {"cmd": "clipset", "s": "貼る文字"} / {"cmd": "ping"} / {"cmd": "info"}
+              {"cmd": "observe"}（画面の部品の一覧を文章で。path でファイルにも書く）
+              {"cmd": "invoke", "tag": "e1"}（observe のタグの部品を動かす）
               {"cmd": "takeover"}（視聴に回されたとき、操作を引き継ぐ）
               {"cmd": "peek", "x": 0.5, "y": 0.5}  （入力欄を全選択＋コピーして中身を読み、クリップボードは元に戻す）
               {"cmd": "send", "path": "/tmp/a.txt"}（PC の Downloads\\DuoRemote へ送る。to_clipboard も可）
@@ -304,6 +306,28 @@ class DuoClient:
             if fut in waiters:
                 waiters.remove(fut)
 
+    async def _wait_reply(self, t: str, timeout: float, timeout_message: str) -> dict:
+        """成功の返事（t）か、error のどちらか先に来た方で進む。error なら、その文で失敗にする。"""
+        loop = asyncio.get_running_loop()
+        ok_fut, err_fut = loop.create_future(), loop.create_future()
+        self._waiters.setdefault(t, []).append(ok_fut)
+        self._waiters.setdefault("error", []).append(err_fut)
+        self.last_error = None
+        done, _pending = await asyncio.wait(
+            {ok_fut, err_fut}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+        )
+        for fut in (ok_fut, err_fut):
+            if not fut.done():
+                fut.cancel()
+                for lst in self._waiters.values():
+                    if fut in lst:
+                        lst.remove(fut)
+        if not done:
+            raise RuntimeError(self.last_error or timeout_message)
+        if err_fut in done:
+            raise RuntimeError(err_fut.result().get("message") or timeout_message)
+        return ok_fut.result()
+
     async def _send(self, msg: dict) -> None:
         await self.ws.send(json.dumps(msg, ensure_ascii=False))
 
@@ -418,6 +442,31 @@ class DuoClient:
         if name == "clipset":
             await self._send({"t": "clip_set", "s": cmd["s"]})
             return {}
+        if name == "observe":
+            # 画面の部品の一覧を文章で取る（スクリーンショットの代わり）。
+            # path を付けると、その文章をファイルにも書く
+            await self._send({"t": "observe"})
+            msg = await self._wait_reply("observed", timeout=30,
+                                         timeout_message="部品の一覧が返りませんでした（時間切れ）")
+            out = {
+                "text": msg.get("text", ""), "count": msg.get("count"),
+                "bytes": msg.get("bytes"), "truncated": msg.get("truncated"),
+                "window": msg.get("window"),
+            }
+            if cmd.get("path"):
+                Path(cmd["path"]).expanduser().write_text(out["text"], encoding="utf-8")
+                out["path"] = cmd["path"]
+            return out
+        if name == "invoke":
+            # observe で返ったタグの部品を動かす。サーバーが、実行前に部品が
+            # 変わっていないか確かめる（変わっていたら error が返る）
+            tag = cmd.get("tag")
+            if not isinstance(tag, str) or not tag:
+                raise RuntimeError("invoke には tag（observe の e1 など）が要ります")
+            await self._send({"t": "invoke", "tag": tag})
+            msg = await self._wait_reply("invoked", timeout=30,
+                                         timeout_message="実行の返事が来ませんでした（時間切れ）")
+            return {"tag": msg.get("tag"), "via": msg.get("via")}
         if name == "peek":
             # 入力欄の中身を読む：今のクリップボードを退避 →（任意でクリックして）全選択＋コピー
             # → クリップボードを読む → 元のクリップボード（文字のときだけ）に戻す。

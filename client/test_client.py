@@ -18,7 +18,9 @@ from websockets.asyncio.server import serve
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 
+from duo_server import observe as observe_mod  # noqa: E402
 from duo_server.input_win import NullInput  # noqa: E402
+from duo_server.observe import Record, Snapshot  # noqa: E402
 from duo_server.server import Settings, make_handler  # noqa: E402
 
 TOKEN = "<MASKED_SECRET_001>"
@@ -118,6 +120,26 @@ async def run_scenario(tmp: Path) -> None:
 
         assert (await client.cmd(cmd="ping"))["ok"]
         assert (await client.cmd(cmd="windows"))["list"] == []
+
+        # observe / invoke（UI Automation の中身は差し替える）
+        def fake_snapshot():
+            return Snapshot(
+                title="テスト画面", text="e1 Button \"最小化\" [0,0 40x30]",
+                records={"e1": Record(tag="e1", name="最小化", control_type=50000, rect=(0, 0, 40, 30))},
+            )
+
+        orig_snap, orig_invoke = observe_mod.take_snapshot, observe_mod.invoke_element
+        observe_mod.take_snapshot = fake_snapshot
+        observe_mod.invoke_element = lambda record, click_at: "invoke"
+        try:
+            observed = await client.cmd(cmd="observe")
+            assert observed["ok"] and observed["count"] == 1 and "e1 Button" in observed["text"]
+            invoked = await client.cmd(cmd="invoke", tag="e1")
+            assert invoked["ok"] and invoked["via"] == "invoke"
+            missing = await client.cmd(cmd="invoke", tag="e99")
+            assert not missing["ok"]
+        finally:
+            observe_mod.take_snapshot, observe_mod.invoke_element = orig_snap, orig_invoke
 
         shot = await client.cmd(cmd="shot", path=str(tmp / "shot.png"))
         assert shot["ok"] and (shot["w"], shot["h"]) == (320, 180)

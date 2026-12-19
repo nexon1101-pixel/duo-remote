@@ -16,7 +16,7 @@ from typing import Any, Callable, Protocol
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
-from . import files, gamepad, protocol, udp as udp_mod
+from . import files, gamepad, observe, protocol, udp as udp_mod
 from .audio import ALLOWED_CHANNELS, ALLOWED_CODECS, ALLOWED_RATES, OPUS_RATE, AudioError
 from .capture import StreamError, output_size
 from .input_win import AudioMuteError, ClipboardError, PowerError, from_windows_newlines, keyboard_layout, to_windows_newlines
@@ -74,11 +74,12 @@ INPUT_TYPES = frozenset({"move", "move_rel", "button", "scroll", "key", "text", 
 # 視聴（role="view"）の接続でも受け付けるメッセージ。映像と音のほか、状態を変えない問い合わせだけ
 VIEWER_ALLOWED = frozenset({
     "list_windows", "window_thumb", "list_monitors", "quality", "transport",
-    "audio", "clip_get", "clip_pull", "takeover",
+    "audio", "clip_get", "clip_pull", "takeover", "observe",
 })
 # 視聴の接続では受け付けない、PC の状態を変えるメッセージ。error で理由を返す
 VIEWER_DENIED = frozenset({
     "mode", "bring", "restore", "power", "local_mute", "clip_set", "file_put", "file_end",
+    "invoke",
 })
 
 VK_RETURN = 0x0D
@@ -313,6 +314,8 @@ class Session:
         self._audio_task: asyncio.Task | None = None
         self._thumb_task: asyncio.Task | None = None
         self.files = files.FileTransfer(self.send, ws.send, backend)
+        # 直前の observe で取った部品の記録（タグ→記録）。invoke が使う
+        self._uia_records: dict | None = None
         self.settings = settings
         self.backend = backend
         self.stream_factory = stream_factory
@@ -943,6 +946,10 @@ class Session:
             await self.clip_get()
         elif t == "clip_set":
             await self.clip_set(msg)
+        elif t == "observe":
+            await self.observe_ui()
+        elif t == "invoke":
+            await self.invoke_ui(msg)
         else:
             if t in INPUT_TYPES:
                 if not self.input_counts:
@@ -1008,6 +1015,42 @@ class Session:
             await self.send({"t": "error", "message": str(e)})
             return
         await self.send({"t": "notice", "message": "PC のクリップボードにコピーしました"})
+
+    async def observe_ui(self) -> None:
+        """画面の部品の一覧を、文章で返す（observe への返事）。記録は、この接続に残す。"""
+        try:
+            snap = await asyncio.to_thread(observe.take_snapshot)
+        except observe.ObserveError as e:
+            await self.send({"t": "error", "message": str(e)})
+            return
+        self._uia_records = snap.records
+        await self.send({
+            "t": "observed", "text": snap.text, "count": len(snap.records),
+            "bytes": len(snap.text.encode("utf-8")), "truncated": snap.truncated,
+            "window": snap.title,
+        })
+
+    async def invoke_ui(self, msg: dict[str, Any]) -> None:
+        """observe のタグの部品を動かす（invoke への返事）。実行前の照合は observe 側が行う。"""
+        tag = msg.get("tag")
+        record = (self._uia_records or {}).get(tag) if isinstance(tag, str) else None
+        if record is None:
+            await self.send({"t": "error", "message": "そのタグの部品がありません。先に observe で画面を見てください"})
+            return
+
+        def click_at(px: int, py: int) -> None:
+            w, h = self.backend.screen_size()
+            if w <= 0 or h <= 0:
+                raise observe.ObserveError("画面の大きさが取れないため、クリックできません")
+            self.backend.button("left", True, px / w, py / h)
+            self.backend.button("left", False, px / w, py / h)
+
+        try:
+            via = await asyncio.to_thread(observe.invoke_element, record, click_at)
+        except observe.ObserveError as e:
+            await self.send({"t": "error", "message": str(e)})
+            return
+        await self.send({"t": "invoked", "tag": tag, "via": via})
 
     async def _window_list(self) -> list[dict]:
         monitors = await asyncio.to_thread(self.backend.monitors)
