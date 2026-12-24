@@ -62,6 +62,77 @@ def test_ffmpeg_cmd_output_idx():
     assert "ddagrab=output_idx=1:" in cmd[cmd.index("-i") + 1]
 
 
+def test_ffmpeg_cmd_qsv_stays_on_gpu():
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", fps=60, src_height=1080)
+    graph = cmd[cmd.index("-i") + 1]
+    # CPU に下ろさず、D3D11 から Quick Sync に渡す
+    assert graph.startswith("ddagrab=") and "hwdownload" not in graph
+    assert graph.endswith(",hwmap=derive_device=qsv,format=qsv,vpp_qsv=format=nv12")
+    assert cmd[cmd.index("-c:v") + 1] == "h264_qsv"
+    assert cmd[cmd.index("-async_depth") + 1] == "1" and cmd[cmd.index("-bf") + 1] == "0"
+    assert cmd[cmd.index("-b:v") + 1] == cmd[cmd.index("-maxrate") + 1] == "8000k"  # CBR
+    assert cmd[cmd.index("-aud") + 1] == "1" and cmd[cmd.index("-forced_idr") + 1] == "1"
+    assert cmd[cmd.index("-g") + 1] == "120"
+
+
+def test_ffmpeg_cmd_qsv_scale_and_window():
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", max_height=721, src_height=1440)
+    graph = cmd[cmd.index("-i") + 1]
+    assert graph.endswith("vpp_qsv=format=nv12:w=trunc(iw*720/ih/2)*2:h=720")
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", window=7, src_height=1080, short_gop=True, fps=60)
+    graph = cmd[cmd.index("-i") + 1]
+    assert graph.startswith("gfxcapture=hwnd=7:") and "hwmap=derive_device=qsv" in graph
+    assert cmd[cmd.index("-g") + 1] == "30"
+    # H.265 は、今は NVENC のときだけ。Quick Sync では H.264 のまま
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", codec="hevc", src_height=1080)
+    assert cmd[cmd.index("-c:v") + 1] == "h264_qsv" and "hevc" not in cmd
+
+
+def test_detect_encoder_tries_each_and_falls_back(monkeypatch):
+    import subprocess
+
+    from duo_server import capture
+
+    class Done:
+        def __init__(self, out="", code=0):
+            self.stdout = out
+            self.stderr = "" if code == 0 else "Cannot load nvcuda.dll"
+            self.returncode = code
+
+    listing = " V..... h264_nvenc   NVIDIA\n V..... h264_qsv   Intel\n V....D libx264   x264\n"
+    tried = []
+
+    def fake_run(cmd, **kw):
+        if "-encoders" in cmd:
+            return Done(listing)
+        enc = cmd[cmd.index("-c:v") + 1]
+        tried.append(enc)
+        return Done(code=0 if enc in working else 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    # 一覧に名前があっても、動かなければ次を試す（Intel だけの PC）
+    working = {"h264_qsv"}
+    assert capture.detect_encoder() == "h264_qsv" and tried == ["h264_nvenc", "h264_qsv"]
+    tried.clear()
+    working = {"h264_nvenc", "h264_qsv"}
+    assert capture.detect_encoder() == "h264_nvenc" and tried == ["h264_nvenc"]
+    working = set()
+    assert capture.detect_encoder() == "libx264"
+    # 一覧にないものは、試さない
+    tried.clear()
+    listing = " V....D libx264   x264\n"
+    assert capture.detect_encoder() == "libx264" and tried == []
+
+
+def test_probe_encoder_with_real_ffmpeg():
+    imageio_ffmpeg = pytest.importorskip("imageio_ffmpeg")
+    from duo_server.capture import probe_encoder
+
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    assert probe_encoder("libx264", exe)
+    assert not probe_encoder("no_such_encoder", exe)
+
+
 def test_ffmpeg_cmd_region():
     cmd = build_ffmpeg_cmd(encoder="h264_nvenc", region=(100, 50, 800, 600), src_height=600)
     graph = cmd[cmd.index("-i") + 1]

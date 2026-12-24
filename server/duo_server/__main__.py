@@ -50,7 +50,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fps", type=int, help="フレームレート")
     p.add_argument("--bitrate", type=int, help="ビットレート（kbps）")
     p.add_argument("--max-height", type=int, help="映像の高さの上限（0は元の大きさ）")
-    p.add_argument("--encoder", choices=["auto", "h264_nvenc", "libx264"], default="auto")
+    p.add_argument("--encoder", choices=["auto", "h264_nvenc", "h264_qsv", "libx264"], default="auto")
     p.add_argument("--ffmpeg", default="ffmpeg", help="ffmpegのパス")
     p.add_argument(
         "--output-idx", type=int, default=0,

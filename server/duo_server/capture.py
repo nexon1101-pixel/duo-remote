@@ -115,7 +115,9 @@ def build_ffmpeg_cmd(
     regionは撮る範囲（モニターの左上からの x, y, 幅, 高さ。画素）。Noneなら画面全体。
     windowを渡すと、画面を切り抜くのではなく、そのウィンドウだけを撮る（Windows Graphics Capture。
     ほかのウィンドウが上に重なっても映らない）。このとき output_idx と region は使わない。
-    codecが "hevc" なら H.265 にする（NVENC のときだけ。同じ画質で、通信量が H.264 の半分くらい）。"""
+    codecが "hevc" なら H.265 にする（NVENC のときだけ。同じ画質で、通信量が H.264 の半分くらい）。
+    encoder が "h264_qsv" なら、Intel の内蔵 GPU（Quick Sync）で圧縮する。撮った画面は GPU に置いたまま、
+    vpp_qsv で色の形（NV12）と大きさを変えて渡す。"""
     hevc = codec == "hevc" and encoder == "h264_nvenc"
     gop = max(fps // 2, 1) if short_gop else max(fps * 2, 1)
     gop_sec = "0.5" if short_gop else "2"
@@ -146,6 +148,21 @@ def build_ffmpeg_cmd(
             "-rc", "cbr", "-b:v", f"{bitrate_kbps}k",
             "-bf", "0", "-g", str(gop), "-forced-idr", "1", "-aud", "1",
         ]
+    elif encoder == "h264_qsv":
+        # D3D11 の画面を、そのまま Quick Sync の形にして渡す（CPU に下ろさない）
+        vpp = "format=nv12"
+        if scale:
+            h = max_height - (max_height % 2)
+            vpp += f":w=trunc(iw*{h}/ih/2)*2:h={h}"
+        graph = f"{grab},hwmap=derive_device=qsv,format=qsv,vpp_qsv={vpp}"
+        enc = [
+            "-c:v", "h264_qsv", "-preset", "veryfast",
+            # 溜めずに1フレームずつ出す（初期値は4フレーム先まで並べて処理する）
+            "-async_depth", "1", "-look_ahead", "0",
+            # 平均と上限を同じにすると、CBR になる
+            "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k",
+            "-bf", "0", "-g", str(gop), "-forced_idr", "1", "-aud", "1",
+        ]
     else:
         graph = f"{grab},hwdownload,format=bgra"
         if scale:
@@ -168,8 +185,34 @@ def build_ffmpeg_cmd(
     ]
 
 
+# auto のときに試す順。前ほど速い（NVIDIA の NVENC、Intel の Quick Sync、CPU）
+ENCODER_ORDER = ("h264_nvenc", "h264_qsv")
+
+
+def probe_encoder(encoder: str, ffmpeg: str = "ffmpeg") -> bool:
+    """その圧縮が、この PC で本当に動くかを、小さな映像を数枚圧縮して確かめる。
+    ffmpeg の一覧（-encoders）に名前があっても、GPU がなければ動かない（配布されている ffmpeg には、
+    NVENC も Quick Sync も入っている）。"""
+    try:
+        r = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-f", "lavfi", "-i", "color=c=black:s=320x240:r=30",
+                "-frames:v", "3", "-pix_fmt", "nv12", "-c:v", encoder, "-f", "null", "-",
+            ],
+            capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0:
+        tail = (r.stderr.strip().splitlines() or [""])[-1]
+        log.info("%s は使えません: %s", encoder, tail)
+    return r.returncode == 0
+
+
 def detect_encoder(ffmpeg: str = "ffmpeg") -> str:
-    """ffmpegがNVENCを使えるか調べる。使えなければlibx264にする。"""
+    """使える圧縮を選ぶ。NVENC、Quick Sync の順に試して、どちらも動かなければlibx264にする。"""
     try:
         out = subprocess.run(
             [ffmpeg, "-hide_banner", "-encoders"],
@@ -177,7 +220,10 @@ def detect_encoder(ffmpeg: str = "ffmpeg") -> str:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return "libx264"
-    return "h264_nvenc" if "h264_nvenc" in out else "libx264"
+    for encoder in ENCODER_ORDER:
+        if encoder in out and probe_encoder(encoder, ffmpeg):
+            return encoder
+    return "libx264"
 
 
 def detect_hevc(ffmpeg: str = "ffmpeg") -> bool:

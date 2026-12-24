@@ -417,7 +417,7 @@ UpSnap の一覧の、PC ごとのメニュー（⋯）からも、接続せず�
 | `--fps` | フレームレート（初期値 60） |
 | `--bitrate` | ビットレート（kbps、初期値 8000） |
 | `--max-height` | 映像の高さの上限。0で元の大きさ。通信が細いときは 1080 や 720 にする |
-| `--encoder` | `auto`（初期値）、`h264_nvenc`、`libx264`。`auto` は、グラフィックボード（NVENC）が使えればそれを使う |
+| `--encoder` | `auto`（初期値）、`h264_nvenc`、`h264_qsv`、`libx264`。`auto` は、NVIDIA のグラフィックボード（NVENC）、Intel の内蔵 GPU（Quick Sync）の順に、実際に圧縮できるかを試して、使えるものを使う。どちらも使えなければ CPU（libx264） |
 | `--output-idx` | 撮るモニターの番号（初期値 0）。モニターが2枚以上で、映像と操作がずれるときに変える |
 | `--window-capture` | ウィンドウを表示するとき、ウィンドウだけを撮るか。`auto`（初期値。ffmpeg に gfxcapture があれば撮る）、`on`、`off`（画面を切り抜く） |
 | `--show-token` | トークンを表示する |
@@ -458,7 +458,7 @@ python -m duo_server
 
 `requirements.txt` には、`websockets`、`PyAudioWPatch`、`vgamepad`、`pystray`、`Pillow` が入っています。後ろの4つは Windows だけです（`pystray` と `Pillow` は、管理画面のタスクトレイのアイコンに使います）。
 
-ffmpeg は、NVENCを使うため、`full` 版のビルドを使います（例: `winget install Gyan.FFmpeg`）。PATHに通すか、`--ffmpeg` でパスを指定します。
+ffmpeg は、NVENC と Quick Sync を使うため、`full` 版のビルドを使います（例: `winget install Gyan.FFmpeg`）。PATHに通すか、`--ffmpeg` でパスを指定します。
 
 ### サーバーのテスト
 
