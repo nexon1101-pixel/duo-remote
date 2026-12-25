@@ -1,7 +1,8 @@
 """画面の取得と動画への圧縮。
 
-ffmpegを子プロセスとして動かし、標準出力に出るH.264かH.265（HEVC）（Annex B形式）を
-フレーム単位に切り分けて取り出す。
+ffmpegを子プロセスとして動かし、H.264かH.265（HEVC）（Annex B形式）のフレームを取り出す。
+ffmpeg には、フレームを NUT の入れ物（-f nut）に入れて標準出力に出させる。
+NUT は、各フレームの大きさを先に書くので、1フレームが届いた時点で切り出せる。
 """
 from __future__ import annotations
 
@@ -16,9 +17,7 @@ log = logging.getLogger(__name__)
 
 _START3 = b"\x00\x00\x01"
 NAL_IDR = 5
-NAL_AUD = 9
 # H.265（HEVC）の NAL タイプ
-HEVC_AUD = 35
 HEVC_KEY = (19, 20, 21)  # IDR_W_RADL、IDR_N_LP、CRA
 HEVC_PARAMETER_SETS = (32, 33, 34)  # VPS、SPS、PPS
 
@@ -38,37 +37,239 @@ def iter_nals(data: bytes, codec: str = "h264"):
         i = j + 3
 
 
+def _nal_start(data: bytes, header_pos: int) -> int:
+    """NAL ヘッダーの位置から、その開始コード（3バイトか4バイト）の先頭の位置を返す。"""
+    s = header_pos - 3
+    return s - 1 if s > 0 and data[s - 1] == 0 else s
+
+
+def aud_first(access_unit: bytes, codec: str = "h264") -> bytes:
+    """AUD（H.264 は NALタイプ9、H.265 は35）を先頭に移す。
+    ffmpeg の dump_extra は、キーフレームの前に SPS と PPS を足すので、AUD が先頭でなくなる。
+    取り決め（docs/protocol.md）では、各フレームの先頭は AUD なので、並べ直す。"""
+    aud = 35 if codec == "hevc" else 9
+    nals = list(iter_nals(access_unit, codec))
+    if not nals or nals[0][1] == aud:
+        return access_unit
+    for k, (pos, nal_type) in enumerate(nals):
+        if nal_type == aud:
+            a = _nal_start(access_unit, pos)
+            b = _nal_start(access_unit, nals[k + 1][0]) if k + 1 < len(nals) else len(access_unit)
+            return access_unit[a:b] + access_unit[:a] + access_unit[b:]
+    return access_unit
+
+
 def is_keyframe(access_unit: bytes, codec: str = "h264") -> bool:
     keys = HEVC_KEY if codec == "hevc" else (NAL_IDR,)
     return any(t in keys for _, t in iter_nals(access_unit, codec))
 
 
-class AccessUnitSplitter:
-    """H.264 か H.265 のバイト列を、AUD（H.264 は NALタイプ9、H.265 は35）を目印に1フレームずつに切り分ける。"""
+class NutError(ValueError):
+    """NUT として読めないデータ。"""
 
-    def __init__(self, max_buffer: int = 16 * 1024 * 1024, codec: str = "h264") -> None:
-        self._buf = b""
+
+class _NeedMore(Exception):
+    """まだ全部届いていない。続きが来てから読み直す。"""
+
+
+# NUT の取り決め（ffmpeg の libavformat/nut.h と同じ値）
+NUT_ID = b"nut/multimedia container\x00"
+NUT_MAIN = 0x4E4D7A561F5F04AD
+NUT_FLAG_CODED_PTS = 8
+NUT_FLAG_STREAM_ID = 16
+NUT_FLAG_SIZE_MSB = 32
+NUT_FLAG_CHECKSUM = 64
+NUT_FLAG_RESERVED = 128
+NUT_FLAG_SM_DATA = 256
+NUT_FLAG_HEADER_IDX = 1024
+NUT_FLAG_MATCH_TIME = 2048
+NUT_FLAG_CODED = 4096
+NUT_FLAG_INVALID = 8192
+
+
+class _Cursor:
+    """バイト列を前から読む。足りなくなったら _NeedMore を投げる。"""
+
+    def __init__(self, buf, pos: int = 0, end: int | None = None) -> None:
+        self.buf = buf
+        self.pos = pos
+        self.end = len(buf) if end is None else end
+
+    def byte(self) -> int:
+        if self.pos >= self.end:
+            raise _NeedMore
+        b = self.buf[self.pos]
+        self.pos += 1
+        return b
+
+    def take(self, n: int) -> bytes:
+        if self.pos + n > self.end:
+            raise _NeedMore
+        data = bytes(self.buf[self.pos:self.pos + n])
+        self.pos += n
+        return data
+
+    def v(self) -> int:
+        """NUT の可変長の整数（7ビットずつ、上の桁から。最上位ビットが1なら続く）。"""
+        value = 0
+        for _ in range(10):
+            b = self.byte()
+            value = (value << 7) | (b & 0x7F)
+            if not b & 0x80:
+                return value
+        raise NutError("整数が長すぎます")
+
+    def s(self) -> int:
+        """符号付きの整数。"""
+        value = self.v() + 1
+        return -(value >> 1) if value & 1 else value >> 1
+
+
+class NutReader:
+    """ffmpeg が出す NUT から、映像のパケット（1つが1フレーム）を順に取り出す。
+
+    生の H.264 のままだと、フレームの終わりは次のフレームの先頭（AUD）が届くまで分からず、
+    1フレーム分（60fps で約17ミリ秒）遅れる。ウィンドウだけを撮るときは、画面が変わらないと
+    次のフレームが来ないので、最後の1枚がもっと長く止まる。NUT は大きさを先に書くので、
+    そのフレームが届いた時点で返せる。
+
+    読むのは ffmpeg の NUT の書き方に要る範囲だけ（版3。横の情報（FLAG_SM_DATA）は使わない）。
+    メインヘッダーで、フレームの書き方の表と、省いた先頭のバイト（elision header）を覚える。
+    """
+
+    def __init__(self, max_buffer: int = 16 * 1024 * 1024) -> None:
+        self._buf = bytearray()
         self._max = max_buffer
-        self._codec = codec
-        self._aud = HEVC_AUD if codec == "hevc" else NAL_AUD
+        self._started = False
+        self._codes: list[tuple[int, int, int, int, int, int]] | None = None
+        self._headers: list[bytes] = [b""]
 
     def feed(self, data: bytes) -> list[bytes]:
         self._buf += data
-        buf = self._buf
-        starts: list[int] = []
-        for off, nal_type in iter_nals(buf, self._codec):
-            if nal_type == self._aud:
-                s = off - 3
-                if s > 0 and buf[s - 1] == 0:  # 4バイトの開始コード
-                    s -= 1
-                starts.append(s)
-        if not starts:
-            if len(buf) > self._max:
-                self._buf = b""
-            return []
-        units = [buf[a:b] for a, b in zip(starts, starts[1:])]
-        self._buf = buf[starts[-1]:]
-        return units
+        out: list[bytes] = []
+        pos = 0
+        while True:
+            cur = _Cursor(self._buf, pos)
+            try:
+                packet = self._next(cur)
+            except _NeedMore:
+                break
+            pos = cur.pos
+            if packet is not None:
+                out.append(packet)
+        if pos:
+            del self._buf[:pos]
+        if len(self._buf) > self._max:
+            raise NutError("フレームが大きすぎるか、NUT として読めません")
+        return out
+
+    def _next(self, cur: _Cursor) -> bytes | None:
+        if not self._started:
+            if cur.take(len(NUT_ID)) != NUT_ID:
+                raise NutError("NUT の始まりではありません")
+            self._started = True
+            return None
+        if cur.pos >= cur.end:
+            raise _NeedMore
+        if cur.buf[cur.pos] == ord("N"):
+            # 開始コードで始まるヘッダー（メイン、ストリーム、同期点、索引、情報）
+            code = int.from_bytes(cur.take(8), "big")
+            size = cur.v()
+            if size > 4096:
+                cur.take(4)  # ヘッダーのチェックサム
+            body = cur.take(size)  # 最後の4バイトは、中身のチェックサム
+            if code == NUT_MAIN:
+                self._read_main(body[:-4])
+            return None
+        return self._frame(cur)
+
+    def _read_main(self, body: bytes) -> None:
+        c = _Cursor(body)
+        try:
+            version = c.v()
+            if version > 3:
+                c.v()  # 小さい版の番号
+            c.v()  # ストリームの数
+            c.v()  # 同期点の間隔
+            for _ in range(c.v()):  # 時間の単位
+                c.v()
+                c.v()
+            codes: list[tuple[int, int, int, int, int, int]] = []
+            pts, mul, stream, head = 0, 1, 0, 0
+            while len(codes) < 256:
+                flags = c.v()
+                fields = c.v()
+                if fields > 0:
+                    pts = c.s()
+                if fields > 1:
+                    mul = c.v()
+                if fields > 2:
+                    stream = c.v()
+                size = c.v() if fields > 3 else 0
+                res = c.v() if fields > 4 else 0
+                count = c.v() if fields > 5 else mul - size
+                if fields > 6:
+                    c.s()
+                if fields > 7:
+                    head = c.v()
+                for _ in range(8, fields):
+                    c.v()
+                if count <= 0:
+                    raise NutError("フレームの書き方の表が読めません")
+                j = 0
+                while j < count and len(codes) < 256:
+                    if len(codes) == ord("N"):
+                        codes.append((NUT_FLAG_INVALID, 0, 0, 0, 0, 0))
+                        continue
+                    codes.append((flags, stream, mul, size + j, res, head))
+                    j += 1
+            headers = [b""]
+            if c.end - c.pos > 0:
+                for _ in range(c.v()):
+                    headers.append(c.take(c.v()))
+        except _NeedMore:
+            raise NutError("メインヘッダーが短すぎます") from None
+        self._codes = codes
+        self._headers = headers
+
+    def _frame(self, cur: _Cursor) -> bytes | None:
+        if self._codes is None:
+            raise NutError("メインヘッダーの前にフレームがあります")
+        flags, stream, mul, size, res, head = self._codes[cur.byte()]
+        if flags & NUT_FLAG_INVALID:
+            raise NutError("使えないフレームの番号です")
+        if flags & NUT_FLAG_CODED:
+            flags ^= cur.v()
+        if flags & NUT_FLAG_SM_DATA:
+            raise NutError("横の情報の付いたフレームには対応していません")
+        if flags & NUT_FLAG_STREAM_ID:
+            stream = cur.v()
+        if flags & NUT_FLAG_CODED_PTS:
+            cur.v()
+        if flags & NUT_FLAG_SIZE_MSB:
+            size += mul * cur.v()
+        if flags & NUT_FLAG_MATCH_TIME:
+            cur.s()
+        if flags & NUT_FLAG_HEADER_IDX:
+            head = cur.v()
+        if flags & NUT_FLAG_RESERVED:
+            res = cur.v()
+        for _ in range(res):
+            cur.v()
+        if head >= len(self._headers):
+            raise NutError("省いた先頭の番号が範囲の外です")
+        if size > 4096:
+            head = 0
+        prefix = self._headers[head]
+        size -= len(prefix)
+        if size < 0:
+            raise NutError("フレームの大きさが読めません")
+        if flags & NUT_FLAG_CHECKSUM:
+            cur.take(4)
+        data = cur.take(size)
+        if stream != 0:
+            return None  # 映像は1本だけ。ほかは使わない
+        return prefix + data
 
 
 def capture_target(
@@ -164,7 +365,9 @@ def build_ffmpeg_cmd(
         *enc,
         *keyframes,
         "-bsf:v", "dump_extra=freq=keyframe",
-        "-f", "hevc" if hevc else "h264", "pipe:1",
+        # NUT に入れて、1フレームずつすぐ書き出す（NutReader を参照）。
+        # 索引は使わないので、溜めないようにする
+        "-f", "nut", "-write_index", "0", "-flush_packets", "1", "pipe:1",
     ]
 
 
@@ -245,12 +448,17 @@ class FfmpegStream:
 
     async def frames(self) -> AsyncIterator[tuple[bool, bytes]]:
         assert self._proc and self._proc.stdout
-        splitter = AccessUnitSplitter(codec=self._codec)
+        reader = NutReader()
         while True:
             chunk = await self._proc.stdout.read(65536)
             if not chunk:
                 break
-            for unit in splitter.feed(chunk):
+            try:
+                units = reader.feed(chunk)
+            except NutError as e:
+                raise StreamError(f"ffmpeg の出力が読めません（{e}）") from e
+            for unit in units:
+                unit = aud_first(unit, self._codec)
                 yield is_keyframe(unit, self._codec), unit
         code = await self._proc.wait()
         tail = "\n".join(self._stderr_tail)
