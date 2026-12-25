@@ -59,6 +59,264 @@ def test_ffmpeg_cmd_output_idx():
     assert "ddagrab=output_idx=1:" in cmd[cmd.index("-i") + 1]
 
 
+def test_ffmpeg_cmd_qsv_stays_on_gpu():
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", fps=60, src_height=1080)
+    graph = cmd[cmd.index("-i") + 1]
+    # 初期値（map）は、CPU に下ろさず、D3D11 のまま NV12 にしてから Quick Sync に渡す
+    assert graph.startswith("ddagrab=") and "hwdownload" not in graph
+    assert graph.endswith(",scale_d3d11=format=nv12,hwmap=derive_device=qsv,format=qsv")
+    assert "-init_hw_device" not in cmd
+    assert cmd[cmd.index("-c:v") + 1] == "h264_qsv"
+    assert cmd[cmd.index("-async_depth") + 1] == "1" and cmd[cmd.index("-bf") + 1] == "0"
+    assert cmd[cmd.index("-b:v") + 1] == cmd[cmd.index("-maxrate") + 1] == "8000k"  # CBR
+    assert cmd[cmd.index("-aud") + 1] == "1" and cmd[cmd.index("-forced_idr") + 1] == "1"
+    assert cmd[cmd.index("-g") + 1] == "120"
+
+
+def test_ffmpeg_cmd_qsv_modes_and_scale():
+    graph = lambda c: c[c.index("-i") + 1]  # noqa: E731
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", max_height=721, src_height=1440)
+    assert graph(cmd).endswith(",scale_d3d11=format=nv12:width=-2:height=720,hwmap=derive_device=qsv,format=qsv")
+    # upload: CPU に下ろして、Quick Sync に上げ直す。GPU の準備を、入力の前に置く
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", qsv_mode="upload", max_height=721, src_height=1440)
+    assert cmd.index("-init_hw_device") < cmd.index("-i")
+    assert cmd[cmd.index("-init_hw_device") + 1] == "qsv=qs" and cmd[cmd.index("-filter_hw_device") + 1] == "qs"
+    assert graph(cmd).endswith(
+        ",hwdownload,format=bgra,hwupload=extra_hw_frames=8,vpp_qsv=format=nv12:w=trunc(iw*720/ih/2)*2:h=720"
+    )
+    # sw: CPU で NV12 にして、圧縮だけ Quick Sync
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", qsv_mode="sw", max_height=721, src_height=1440)
+    assert graph(cmd).endswith(",hwdownload,format=bgra,scale=-2:720:flags=fast_bilinear,format=nv12")
+    assert "-init_hw_device" not in cmd and cmd[cmd.index("-c:v") + 1] == "h264_qsv"
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", window=7, src_height=1080, short_gop=True, fps=60)
+    assert graph(cmd).startswith("gfxcapture=hwnd=7:") and "hwmap=derive_device=qsv" in graph(cmd)
+    assert cmd[cmd.index("-g") + 1] == "30"
+    # H.265 は、今は NVENC のときだけ。Quick Sync では H.264 のまま
+    cmd = build_ffmpeg_cmd(encoder="h264_qsv", codec="hevc", src_height=1080)
+    assert cmd[cmd.index("-c:v") + 1] == "h264_qsv" and "hevc" not in cmd
+
+
+def test_probe_capture_cmd_uses_the_real_capture_path():
+    from duo_server.capture import probe_capture_cmd
+
+    cmd = probe_capture_cmd("h264_qsv", "ffmpeg", "upload")
+    # 本物の撮影（ddagrab）と、サーバーと同じ組み立てで、数枚だけ圧縮して捨てる
+    assert cmd[cmd.index("-i") + 1].startswith("ddagrab=output_idx=0:framerate=30:")
+    assert "hwupload=extra_hw_frames=8" in cmd[cmd.index("-i") + 1] and "-init_hw_device" in cmd
+    assert cmd[-5:] == ["-frames:v", "5", "-f", "null", "-"] and "-bsf:v" not in cmd
+    assert cmd[cmd.index("-loglevel") + 1] == "error"
+
+
+def test_choose_qsv_mode_tries_modes_in_order(monkeypatch):
+    import subprocess
+
+    from duo_server import capture
+
+    class Done:
+        def __init__(self, code):
+            self.returncode = code
+            self.stdout = ""
+            self.stderr = "" if code == 0 else "Could not create the texture (80070057)"
+
+    tried = []
+    working = set()
+
+    def fake_run(cmd, **kw):
+        graph = cmd[cmd.index("-i") + 1]
+        mode = "map" if "scale_d3d11" in graph else "upload" if "hwupload" in graph else "sw"
+        tried.append(mode)
+        return Done(0 if mode in working else 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    capture.choose_qsv_mode.cache_clear()
+    working = {"sw"}
+    assert capture.choose_qsv_mode("ffmpeg-a") == "sw" and tried == ["map", "upload", "sw"]
+    tried.clear()
+    working = {"map", "upload", "sw"}
+    assert capture.choose_qsv_mode("ffmpeg-b") == "map" and tried == ["map"]
+    working = set()
+    assert capture.choose_qsv_mode("ffmpeg-c") is None
+    capture.choose_qsv_mode.cache_clear()
+
+
+def test_detect_encoder_tries_each_and_falls_back(monkeypatch):
+    import subprocess
+
+    from duo_server import capture
+
+    class Done:
+        def __init__(self, out="", code=0):
+            self.stdout = out
+            self.stderr = "" if code == 0 else "Cannot load nvcuda.dll"
+            self.returncode = code
+
+    listing = " V..... h264_nvenc   NVIDIA\n V..... h264_qsv   Intel\n V....D libx264   x264\n"
+    tried = []
+
+    capture_ok = True
+
+    def fake_run(cmd, **kw):
+        if "-encoders" in cmd:
+            return Done(listing)
+        if cmd[cmd.index("-i") + 1].startswith("ddagrab"):
+            return Done(code=0 if capture_ok else 1)  # 本物の撮影での確かめ
+        enc = cmd[cmd.index("-c:v") + 1]
+        tried.append(enc)
+        return Done(code=0 if enc in working else 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    capture.choose_qsv_mode.cache_clear()
+    # 一覧に名前があっても、動かなければ次を試す（Intel だけの PC）
+    working = {"h264_qsv"}
+    assert capture.detect_encoder() == "h264_qsv" and tried == ["h264_nvenc", "h264_qsv"]
+    tried.clear()
+    working = {"h264_nvenc", "h264_qsv"}
+    assert capture.detect_encoder() == "h264_nvenc" and tried == ["h264_nvenc"]
+    working = set()
+    assert capture.detect_encoder() == "libx264"
+    # 小さな映像は圧縮できても、本物の撮影から渡せなければ、Quick Sync は選ばない（ui-pc で起きた）
+    working = {"h264_qsv"}
+    capture_ok = False
+    capture.choose_qsv_mode.cache_clear()
+    assert capture.detect_encoder() == "libx264"
+    capture.choose_qsv_mode.cache_clear()
+    # 一覧にないものは、試さない
+    tried.clear()
+    listing = " V....D libx264   x264\n"
+    assert capture.detect_encoder() == "libx264" and tried == []
+
+
+def test_probe_encoder_with_real_ffmpeg():
+    imageio_ffmpeg = pytest.importorskip("imageio_ffmpeg")
+    from duo_server.capture import probe_encoder
+
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    assert probe_encoder("libx264", exe)
+    assert not probe_encoder("no_such_encoder", exe)
+
+
+
+class _FakeStream:
+    """FallbackStream の確かめ用。frames は、items を順に出す（例外なら投げる。"hang" なら止まったまま）。"""
+
+    def __init__(self, items):
+        self.items = items
+        self.started = self.stopped = False
+
+    async def start(self):
+        self.started = True
+
+    async def frames(self):
+        import asyncio
+
+        for item in self.items:
+            if item == "hang":
+                await asyncio.sleep(3600)
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    async def stop(self):
+        self.stopped = True
+
+
+def _collect(stream, limit=10, timeout=5.0):
+    import asyncio
+
+    async def run():
+        got = []
+        await stream.start()
+
+        async def read():
+            async for item in stream.frames():
+                got.append(item)
+                if len(got) >= limit:
+                    return
+
+        try:
+            await asyncio.wait_for(read(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        await stream.stop()
+        return got
+
+    return asyncio.run(run())
+
+
+def test_fallback_stream_switches_to_x264_when_hw_fails_before_first_frame():
+    from duo_server.capture import EncoderState, FallbackStream, StreamError
+
+    state = EncoderState("h264_qsv", "map")
+    primary = _FakeStream([StreamError("ffmpeg が終了しました（コード -22）\nCould not create the texture (80070057)")])
+    fallback = _FakeStream([(True, b"k"), (False, b"p")])
+    stream = FallbackStream(primary, lambda: fallback, state, first_frame_sec=1.0)
+    assert _collect(stream) == [(True, b"k"), (False, b"p")]
+    assert primary.stopped and fallback.started and fallback.stopped
+    # 次からの撮影は、初めから libx264
+    assert state.encoder == "libx264" and state.qsv_mode is None
+    assert state.fell_back_reason == "Could not create the texture (80070057)"
+
+
+def test_fallback_stream_switches_when_no_frame_arrives_in_time():
+    from duo_server.capture import EncoderState, FallbackStream
+
+    state = EncoderState("h264_qsv", "sw")
+    primary = _FakeStream(["hang"])
+    fallback = _FakeStream([(True, b"k")])
+    stream = FallbackStream(primary, lambda: fallback, state, first_frame_sec=0.1)
+    assert _collect(stream) == [(True, b"k")]
+    assert state.encoder == "libx264" and "0.1秒" in state.fell_back_reason
+
+
+def test_fallback_stream_keeps_hw_after_first_frame_and_waits_for_windows():
+    from duo_server.capture import EncoderState, FallbackStream, StreamError
+
+    # 1枚でも届いたあとに止まったら、替えずに、そのまま止まったことを伝える（撮り直しは server.py がする）
+    state = EncoderState("h264_qsv", "map")
+    stream = FallbackStream(_FakeStream([(True, b"k"), StreamError("x")]), lambda: _FakeStream([]), state)
+    with pytest.raises(StreamError):
+        _collect(stream)
+    assert state.encoder == "h264_qsv"
+    # ウィンドウだけを撮るときは、時間では替えない（中身が変わるまで1枚も来ないため）
+    made = []
+    stream = FallbackStream(_FakeStream(["hang"]), lambda: made.append(1), state, first_frame_sec=None)
+    assert _collect(stream, timeout=0.3) == [] and made == [] and state.encoder == "h264_qsv"
+
+
+
+def test_fallback_stream_restores_hw_when_x264_also_fails():
+    """libx264 でも撮れなければ、止まった理由は圧縮ではない（画面のロックなど）。GPU に戻して、止まったことを伝える。"""
+    from duo_server.capture import EncoderState, FallbackStream, StreamError
+
+    state = EncoderState("h264_qsv", "map")
+    stream = FallbackStream(
+        _FakeStream([StreamError("DXGI_ERROR_ACCESS_LOST")]),
+        lambda: _FakeStream([StreamError("DXGI_ERROR_ACCESS_LOST")]),
+        state, first_frame_sec=1.0,
+    )
+    with pytest.raises(StreamError):
+        _collect(stream)
+    assert state.encoder == "h264_qsv" and state.qsv_mode == "map" and state.fell_back_reason is None
+
+def test_fallback_stream_with_real_ffmpeg():
+    """GPU の圧縮が動かない ffmpeg のかわりに、ない圧縮を指定して、本物の libx264 に替わることを確かめる。"""
+    from duo_server.capture import EncoderState, FallbackStream, FfmpegStream
+
+    imageio_ffmpeg = pytest.importorskip("imageio_ffmpeg")
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    out = build_ffmpeg_cmd(encoder="libx264")
+    out = out[out.index("-bsf:v"):]
+    src = [exe, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30", "-t", "1"]
+    bad = FfmpegStream(src + ["-c:v", "no_such_encoder", *out])
+    good = lambda: FfmpegStream(  # noqa: E731
+        src + ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "15",
+               "-x264-params", "aud=1:repeat-headers=1", *out]
+    )
+    state = EncoderState("h264_qsv", "map")
+    got = _collect(FallbackStream(bad, good, state, first_frame_sec=3.0), limit=5)
+    assert len(got) == 5 and got[0][0] is True
+    assert state.encoder == "libx264"
+
 def test_ffmpeg_cmd_region():
     cmd = build_ffmpeg_cmd(encoder="h264_nvenc", region=(100, 50, 800, 600), src_height=600)
     graph = cmd[cmd.index("-i") + 1]

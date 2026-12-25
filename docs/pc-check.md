@@ -41,7 +41,7 @@ Get-Command git, python, py, ffmpeg -ErrorAction SilentlyContinue | Select-Objec
    ```
    duo_server 0.6.0 を起動しました: 0.0.0.0:8765（エンコーダー: h264_nvenc）
    ```
-   - エンコーダーが `libx264` になっていたら、そのことを報告する（NVIDIA のグラフィックボードの機能が使えていない）
+   - エンコーダーが `libx264` になっていたら、そのことを報告する（NVIDIA のグラフィックボード（NVENC）も、Intel の内蔵 GPU（Quick Sync、`h264_qsv`）も使えていない）
 5. この画面は、最後まで閉じない
 
 ### 4. サーバーを自己診断する
@@ -88,7 +88,7 @@ powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE
 
 ## サーバーの起動
 - 起動できたか: はい / いいえ
-- エンコーダー: h264_nvenc / libx264
+- エンコーダー: h264_nvenc / h264_qsv / libx264
 - 途中で出たエラー: （あれば、そのまま貼る）
 
 ## 自己診断（check.bat --window）

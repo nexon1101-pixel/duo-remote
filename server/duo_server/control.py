@@ -30,7 +30,7 @@ SETTING_LIMITS: dict[str, tuple[int, int]] = {
     "output_idx": (0, 15),
     "control_idle_timeout_min": (0, 240),
 }
-ENCODERS = ("auto", "h264_nvenc", "libx264")
+ENCODERS = ("auto", "h264_nvenc", "h264_qsv", "libx264")
 # 管理画面を開くブラウザー。edge: Edge のアプリ表示（アドレスバーのないウィンドウ）、chrome: Chrome のタブ、default: いつものブラウザー
 PANEL_BROWSERS = ("edge", "chrome", "default")
 DEFAULTS: dict[str, Any] = {

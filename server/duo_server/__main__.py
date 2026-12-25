@@ -14,7 +14,8 @@ from websockets.asyncio.server import serve
 from . import __version__, files, localctl, watchdog
 from .audio import AudioStream
 from .capture import (
-    FfmpegStream, build_ffmpeg_cmd, capture_target, detect_encoder, detect_hevc, detect_window_capture,
+    HW_FIRST_FRAME_SEC, EncoderState, FallbackStream, FfmpegStream, build_ffmpeg_cmd, capture_target,
+    choose_qsv_mode, detect_encoder, detect_hevc, detect_window_capture,
 )
 from .input_win import create_input
 from . import gamepad
@@ -50,7 +51,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fps", type=int, help="フレームレート")
     p.add_argument("--bitrate", type=int, help="ビットレート（kbps）")
     p.add_argument("--max-height", type=int, help="映像の高さの上限（0は元の大きさ）")
-    p.add_argument("--encoder", choices=["auto", "h264_nvenc", "libx264"], default="auto")
+    p.add_argument("--encoder", choices=["auto", "h264_nvenc", "h264_qsv", "libx264"], default="auto")
     p.add_argument("--ffmpeg", default="ffmpeg", help="ffmpegのパス")
     p.add_argument(
         "--output-idx", type=int, default=0,
@@ -86,6 +87,12 @@ async def run(args: argparse.Namespace) -> None:
     )
     port = args.port or cfg.get("port", 8765)
     encoder = detect_encoder(args.ffmpeg) if args.encoder == "auto" else args.encoder
+    qsv_mode = None
+    if encoder == "h264_qsv":
+        # 本物の撮影で、Quick Sync に画面を渡せる方法を選ぶ。どれも通らなければ、いちばん確かな sw で試し、
+        # 映像が出なければ libx264 に替える（FallbackStream）
+        qsv_mode = choose_qsv_mode(args.ffmpeg) or "sw"
+    enc_state = EncoderState(encoder, qsv_mode)
     files.FFMPEG = args.ffmpeg
     settings.hevc_available = encoder == "h264_nvenc" and detect_hevc(args.ffmpeg)
     if args.window_capture == "auto":
@@ -99,24 +106,30 @@ async def run(args: argparse.Namespace) -> None:
     def stream_factory(
         s: Settings, src: tuple[int, int], region: tuple[int, int, int, int] | None, monitor: dict | None,
         window: int | None = None,
-    ) -> FfmpegStream:
-        if window is not None:
+    ):
+        if window is None:
+            # 主モニターは --output-idx、そのほか（仮想ディスプレイなど）は、調べた DXGI の番号
+            if monitor is not None and monitor.get("adapter") not in (None, 0):
+                log.warning("このモニターは、別のグラフィックアダプター（%s）にあります", monitor["adapter"])
+            output_idx, relative = capture_target(monitor, region, args.output_idx)
+        else:
+            output_idx, relative = args.output_idx, None
+
+        def make(enc: str, mode: str | None) -> FfmpegStream:
             cmd = build_ffmpeg_cmd(
-                ffmpeg=args.ffmpeg, fps=s.fps, bitrate_kbps=s.bitrate_kbps, encoder=encoder,
-                max_height=s.max_height, src_height=src[1], window=window, codec=s.codec,
-                short_gop=s.short_gop,
+                ffmpeg=args.ffmpeg, fps=s.fps, bitrate_kbps=s.bitrate_kbps, encoder=enc,
+                max_height=s.max_height, src_height=src[1], region=relative, output_idx=output_idx,
+                window=window, codec=s.codec, short_gop=s.short_gop, qsv_mode=mode or "map",
             )
             return FfmpegStream(cmd, s.codec)
-        # 主モニターは --output-idx、そのほか（仮想ディスプレイなど）は、調べた DXGI の番号
-        if monitor is not None and monitor.get("adapter") not in (None, 0):
-            log.warning("このモニターは、別のグラフィックアダプター（%s）にあります", monitor["adapter"])
-        output_idx, relative = capture_target(monitor, region, args.output_idx)
-        cmd = build_ffmpeg_cmd(
-            ffmpeg=args.ffmpeg, fps=s.fps, bitrate_kbps=s.bitrate_kbps, encoder=encoder,
-            max_height=s.max_height, src_height=src[1], region=relative, output_idx=output_idx, codec=s.codec,
-            short_gop=s.short_gop,
+
+        if enc_state.encoder != "h264_qsv":
+            return make(enc_state.encoder, None)
+        # Quick Sync で映像が出なかったら、libx264 に替えて続ける
+        return FallbackStream(
+            make("h264_qsv", enc_state.qsv_mode), lambda: make("libx264", None), enc_state,
+            first_frame_sec=HW_FIRST_FRAME_SEC if window is None else None,
         )
-        return FfmpegStream(cmd, s.codec)
 
     def audio_factory(rate: int, channels: int, codec: str = "pcm") -> AudioStream:
         return AudioStream(args.ffmpeg, rate, channels, codec=codec)
@@ -154,7 +167,7 @@ async def run(args: argparse.Namespace) -> None:
     try:
         # close_timeout: 応答しない相手を閉じるときに、待つ時間（秒）
         async with serve(handler, args.host, port, max_size=1024 * 1024, close_timeout=2):
-            print(f"duo_server {__version__} を起動しました: {args.host}:{port}（エンコーダー: {encoder}{'、H.265 も使えます' if settings.hevc_available else ''}）")
+            print(f"duo_server {__version__} を起動しました: {args.host}:{port}（エンコーダー: {encoder}{'（' + qsv_mode + '）' if qsv_mode else ''}{'、H.265 も使えます' if settings.hevc_available else ''}）")
             print(f"仮想ディスプレイ: {'使えます' if virtual else 'ドライバーが入っていません'}")
             print(f"ゲームパッド: {'使えます' if pad_probe[0] else '使えません（' + pad_probe[1] + '）'}")
             print(
