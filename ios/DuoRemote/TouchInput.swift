@@ -69,6 +69,8 @@ final class TouchInput: NSObject, UIGestureRecognizerDelegate, UIPointerInteract
 
     func install(on view: VideoContainerView) {
         self.view = view
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelInputBoundary),
+                                               name: .duoInputBoundary, object: nil)
         view.isMultipleTouchEnabled = true
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
@@ -269,6 +271,7 @@ final class TouchInput: NSObject, UIGestureRecognizerDelegate, UIPointerInteract
             dragging = true
             sendButton("left", down: true, at: nil)
         case (.trackpad, .changed):
+            guard dragging else { return }
             moveCursor(by: CGPoint(x: location.x - lastPressLocation.x, y: location.y - lastPressLocation.y))
             lastPressLocation = location
         case (.trackpad, .ended), (.trackpad, .cancelled), (.trackpad, .failed):
@@ -439,6 +442,18 @@ final class TouchInput: NSObject, UIGestureRecognizerDelegate, UIPointerInteract
                 v.y *= 0.93
             }
         }
+    }
+
+    @objc private func cancelInputBoundary() {
+        if dragging { sendButton("left", down: false, at: nil) }
+        dragging = false
+        lastTap = nil
+        for recognizer in view?.gestureRecognizers ?? [] where recognizer.isEnabled {
+            recognizer.isEnabled = false
+            recognizer.isEnabled = true
+        }
+        twoFinger = .undecided
+        stopInertia()
     }
 
     func stopInertia() {

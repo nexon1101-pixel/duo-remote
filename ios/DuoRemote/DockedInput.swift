@@ -10,15 +10,14 @@ import SwiftUI
 struct DockedInput: View {
     @EnvironmentObject private var session: RemoteSession
     @AppStorage(OverlayKeyboard.layoutKey) private var layout = OverlayKeyboardLayout.us
-    @AppStorage(Self.showKeysKey) private var showKeys = true
+    @AppStorage(Self.showKeysKey) private var showKeys = false
     @AppStorage(Self.showPadKey) private var showPad = true
 
     /// 「…」のメニュー。上の画面の角に出すより、下の画面の帯にある方が、押しやすい
-    let menuButton: AnyView
-    /// ウィンドウの一覧を開くボタン。切り替えは何度もするので、帯に置く
-    let windowsButton: AnyView
+    let commonControls: AnyView
+    let shortcutStrip: AnyView
 
-    static let showKeysKey = "dockShowKeys"
+    static let showKeysKey = "dockShowKeysV2"
     static let showPadKey = "dockShowPad"
 
     private static let spacing: CGFloat = 8
@@ -35,6 +34,7 @@ struct DockedInput: View {
     var body: some View {
         VStack(spacing: 8) {
             toolbar
+            shortcutStrip
             GeometryReader { proxy in
                 content(in: proxy.size)
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
@@ -73,9 +73,11 @@ struct DockedInput: View {
                 }
             }
         } else if showKeys {
-            let width = max(size.width - inset, 1)
-            let height = min(width * ratio * Self.maxStretch, max(size.height - inset, 1))
+            let heightLimit = max(size.height - inset, 1)
+            let width = max(min(size.width - inset, heightLimit / ratio), 1)
+            let height = min(width * ratio * Self.maxStretch, heightLimit)
             keyboard(width: width, height: height)
+                .frame(maxWidth: .infinity, alignment: .center)
         } else if showPad {
             TrackpadPad(send: session.send, zones: .sides)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -92,10 +94,11 @@ struct DockedInput: View {
 
     /// 上の帯。キーボードとトラックパッドの出し入れ、IME の切り替え、メニュー、全部しまうボタン
     private var toolbar: some View {
-        HStack(spacing: UIMetrics.spacing) {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            commonControls
             toggle(systemImage: "keyboard", isOn: $showKeys, label: "キーボード")
             toggle(systemImage: "rectangle.and.hand.point.up.left", isOn: $showPad, label: "トラックパッド")
-            Spacer()
             Button {
                 session.toggleIME()
             } label: {
@@ -108,8 +111,6 @@ struct DockedInput: View {
                 .glass(in: Capsule(), tint: session.imeOn == true ? .accentColor : nil, interactive: true)
             }
             .buttonStyle(.plain)
-            windowsButton
-            menuButton
             Button {
                 showKeys = false
                 showPad = false
@@ -119,14 +120,21 @@ struct DockedInput: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("キーボードとトラックパッドを隠す")
+          }
         }
+        .frame(height: Self.toolbarHeight)
         .font(.callout.weight(.semibold))
         .foregroundStyle(.white)
     }
 
     private func toggle(systemImage: String, isOn: Binding<Bool>, label: String) -> some View {
         Button {
+            session.releaseInputBoundary()
             isOn.wrappedValue.toggle()
+            // 普段は大きいパッド。キーボードを開くときだけ面を譲り、閉じたらパッドへ。
+            if label == "キーボード" {
+                showPad = !showKeys
+            }
         } label: {
             Image(systemName: systemImage)
                 .frame(width: 48, height: Self.toolbarHeight)
@@ -137,14 +145,14 @@ struct DockedInput: View {
     }
 }
 
-/// 半開きで、キーボードとトラックパッドを両方しまったときに、下の端に出すボタン。押すと両方出す
+/// 入力面をしまったときの復帰ボタン。普段使うトラックパッドを表示する。
 struct DockedInputRestoreButton: View {
-    @AppStorage(DockedInput.showKeysKey) private var showKeys = true
+    @AppStorage(DockedInput.showKeysKey) private var showKeys = false
     @AppStorage(DockedInput.showPadKey) private var showPad = true
 
     var body: some View {
         Button {
-            showKeys = true
+            showKeys = false
             showPad = true
         } label: {
             HStack(spacing: 10) {

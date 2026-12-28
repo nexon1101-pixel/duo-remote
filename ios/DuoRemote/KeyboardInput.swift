@@ -59,6 +59,21 @@ struct HardwareKeyView: UIViewRepresentable {
 final class KeyCaptureView: UIView {
     weak var session: RemoteSession?
     var isActive = false
+    private var ignoredUntilUp: Set<Int> = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        NotificationCenter.default.addObserver(self, selector: #selector(inputBoundary),
+                                               name: .duoInputBoundary, object: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func inputBoundary() {
+        ignoredUntilUp.formUnion(pressed.keys)
+        ignoredUntilUp.formUnion(zenkakuDown)
+        releaseAll()
+        zenkakuDown.removeAll()
+    }
 
     /// 押しているキー（スキャンコード）と、押し続けたときの繰り返し
     private var held: [Int: Task<Void, Never>] = [:]
@@ -105,16 +120,20 @@ final class KeyCaptureView: UIView {
 
     override func resignFirstResponder() -> Bool {
         releaseAll()
+        ignoredUntilUp.removeAll()
+        zenkakuDown.removeAll()
         return super.resignFirstResponder()
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard isActive, session?.state == .connected, session?.isViewer == false else { return }
         var others = Set<UIPress>()
         for press in presses {
             guard let usage = press.key?.keyCode.rawValue else {
                 others.insert(press)
                 continue
             }
+            if ignoredUntilUp.contains(usage) { continue }
             switch usage {
             case KeyMap.hidLang1: // かな
                 session?.setIME(true)
@@ -161,6 +180,7 @@ final class KeyCaptureView: UIView {
                 others.insert(press)
                 continue
             }
+            if ignoredUntilUp.remove(usage) != nil { continue }
             if usage == KeyMap.hidLang1 || usage == KeyMap.hidLang2 { continue }
             if zenkakuDown.remove(usage) != nil { continue }
             if let sc = pressed.removeValue(forKey: usage) {

@@ -82,7 +82,7 @@ enum UIMetrics {
     /// 丸いボタン（右下のウィンドウ、トラックパッド、キーボード、右上の「…」）の高さ
     static let buttonHeight: CGFloat = 44
     /// 半開きの、下の画面の帯に置く、背の低いボタンの高さ
-    static let compactButtonHeight: CGFloat = 34
+    static let compactButtonHeight: CGFloat = 44
     /// ボタンとボタンの間隔
     static let spacing: CGFloat = 10
     /// 画面の端からの余白

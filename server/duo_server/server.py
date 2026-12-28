@@ -254,6 +254,26 @@ def choose_codec(wanted: Any, hevc_available: bool) -> str:
     return "h264"
 
 
+# Windows set-1 make codes. A stored binding is exactly one chord, never arbitrary events.
+_MOD_GROUPS = ({0x1D, 0xE01D}, {0x2A, 0x36}, {0x38, 0xE038}, {0xE05B, 0xE05C})
+_SHORTCUT_MODS = set().union(*_MOD_GROUPS)
+
+
+def shortcut_chord(mods, sc):
+    if (not isinstance(mods, list) or len(mods) > 4
+            or any(type(m) is not int or m not in _SHORTCUT_MODS for m in mods)
+            or len(set(mods)) != len(mods) or type(sc) is not int or sc in _SHORTCUT_MODS
+            or not (1 <= sc <= 0x7F or 0xE001 <= sc <= 0xE07F)):
+        return None
+    if any(len(group.intersection(mods)) > 1 for group in _MOD_GROUPS):
+        return None
+    if sc == 0x26 and set(mods) & {0xE05B, 0xE05C}:  # Win+L must not strand the session.
+        return None
+    if sc == 0xE053 and set(mods) & {0x1D, 0xE01D} and set(mods) & {0x38, 0xE038}:
+        return None
+    return (*mods, sc)
+
+
 def release_held(backend, held: set) -> None:
     """押したままのボタンとキーを、すべて離す。"""
     for kind, value in sorted(held, key=repr):
@@ -320,6 +340,9 @@ class Session:
         self.backend = backend
         self.stream_factory = stream_factory
         self.held: set = set()
+        self.shortcuts = False
+        self._context_epoch = 0
+        self._changing_target = False
         self.window: int | None = None  # 表示しているウィンドウ。Noneなら、ウィンドウ1つではない
         self.region: tuple[int, int, int, int] | None = None
         # 撮っているモニター。Noneなら主モニター。仮想ディスプレイのデスクトップを映すときは、そのモニター
@@ -892,6 +915,24 @@ class Session:
         # 入力（INPUT_TYPES、pad、pad_off）と、知らない形式は、静かに捨てる
         return True
 
+    def release_inputs(self):
+        release_held(self.backend, self.held)
+        self.stop_pad()
+
+    def context_args(self):
+        return self.window, self.monitor["name"] if self.monitor else None
+
+    async def apply_shortcut(self, msg):
+        if not self.shortcuts:
+            return
+        app_id, wid = msg.get("app_id"), msg.get("window_id")
+        chord = shortcut_chord(msg.get("mods"), msg.get("sc"))
+        if (isinstance(app_id, str) and 0 < len(app_id) <= 260 and type(wid) is int and wid > 0 and chord
+                and not self._changing_target and not self.held
+                and self.backend.app_shortcut((app_id, wid), *self.context_args(), chord)):
+            return
+        await self.send_notice("ショートカットは送りませんでした。前面の対象と押したままのキーを確認してください")
+
     async def request_takeover(self) -> None:
         """視聴の接続が、操作を引き継ぐ。今の操作側は切られ、状態（仮想ディスプレイなど）は引き継ぐ。"""
         if self.role == "control":
@@ -902,6 +943,8 @@ class Session:
 
     async def handle(self, msg: dict[str, Any]) -> None:
         t = msg.get("t")
+        if self.taken_over:
+            return
         if self.role == "view" and await self._viewer_gate(msg, t):
             return
         if t == "takeover":
@@ -911,10 +954,19 @@ class Session:
         elif t == "window_thumb":
             await self.window_thumbs(msg)
         elif t == "mode":
+            self._changing_target = True
             try:
                 await self.set_mode(msg)
             finally:
-                await self._resume_video()
+                try:
+                    await self._resume_video()
+                finally:
+                    self._changing_target = False
+                    self._context_epoch += 1  # resend after the mode reply, even for the same app
+        elif t == "release_inputs":
+            self.release_inputs()
+        elif t == "app_shortcut":
+            await self.apply_shortcut(msg)
         elif t == "list_monitors":
             monitors = await asyncio.to_thread(self.backend.monitors)
             await self.send({"t": "monitors", "list": [monitor_info(m) for m in monitors]})
@@ -1181,8 +1233,11 @@ class Session:
                 return
         elif fit_w and fit_h and fit_w > 0 and fit_h > 0:
             # ウィンドウが出ているモニターの作業領域に、大きさを合わせる
-            found = monitor_of(self.backend.window_info(wid)["rect"], self.backend.monitors())
-            await asyncio.to_thread(self.backend.fit_window, wid, fit_w, fit_h, found["work"] if found else None)
+            row = self.backend.window_info(wid)
+            found = monitor_of(row["rect"], self.backend.monitors()) if row else None
+            if not found or not await asyncio.to_thread(self.backend.fit_and_remember, wid, fit_w, fit_h, found["work"]):
+                await self.send({"t": "error", "message": "元のウィンドウ配置を保存してサイズを変更できませんでした"})
+                return
         # 上に他のウィンドウが重なると映像にも映るので、前に出す
         if not await asyncio.to_thread(self.backend.focus_window, wid):
             log.warning("ウィンドウを前に出せませんでした: %s", wid)
@@ -1426,7 +1481,13 @@ def make_handler(
 
         async def later() -> None:
             await asyncio.sleep(delay)
-            await run_cleanup()
+            async with cleanup_lock:
+                if active["control"] is not None or cleanup["task"] is not asyncio.current_task():
+                    return
+                # Native restore is already starting. Rejoining can cancel the timer but cannot
+                # cancel work already running in a thread; finish it BEFORE accepting new input.
+                cleanup["task"] = None
+                await run_cleanup()
 
         task = asyncio.create_task(later())
         cleanup["task"] = task
@@ -1474,14 +1535,25 @@ def make_handler(
             if msg is not None:
                 await session.handle(msg)
 
-    async def watch_ime(ws: ServerConnection) -> None:
+    async def watch_ime(session: Session) -> None:
+        ws = session.ws
         last: bool | None = None
+        last_context = None
         while True:
             # 前面のアプリが固まっていても止まらないよう、別のスレッドで問い合わせる
             state = await asyncio.to_thread(backend.ime_state)
             if state is not None and state != last:
                 last = state
                 await ws.send(protocol.dumps({"t": "ime_state", "on": state}))
+            if session.shortcuts and session.role == "control" and not session.taken_over and not session._changing_target:
+                epoch, target = session._context_epoch, session.context_args()
+                app, wid = await asyncio.to_thread(backend.foreground_context, *target)
+                context = epoch, target, app, wid
+                if (context != last_context and epoch == session._context_epoch and target == session.context_args()
+                        and not session.taken_over and not session._changing_target):
+                    # Never include a document title, full path, typed text, or foreground history.
+                    await session.send({"t": "foreground_app", "app_id": app, "label": app, "window_id": wid})
+                    last_context = context
             await asyncio.sleep(IME_POLL_SEC)
 
     # つながっている接続の数。1つ以上の間、PCがスリープしないようにする。
@@ -1516,6 +1588,10 @@ def make_handler(
         old = active["control"]
         if old is requester:
             return
+        if old is not None:
+            old.taken_over = True
+            old.taken_over_same_device = same_device
+            old.release_inputs()  # before the new controller can press a key
         active["control"] = requester
         requester.role = "control"
         cancel_cleanup()  # 戻す予定があったら、引き継ぎ先が続きから使う
@@ -1534,8 +1610,6 @@ def make_handler(
                 COLOR_TAKEOVER,
             )
         if old is not None:
-            old.taken_over = True
-            old.taken_over_same_device = same_device
             await old.send_notice("同じ端末がつなぎ直しました" if same_device else "別の端末が操作を引き継ぎました")
             # 閉じるのは裏で行う（この接続の応答を待たせないため）
             task = asyncio.create_task(_close_quietly(old.ws, 1000, "同じ端末がつなぎ直しました" if same_device else "別の端末が操作を引き継ぎました"))
@@ -1582,6 +1656,7 @@ def make_handler(
             role="control" if is_control else "view",
         )
         session.on_takeover = takeover
+        session.shortcuts = hello.get("shortcuts") is True
         client_name = hello.get("client")
         session.client_name = client_name[:64] if isinstance(client_name, str) else ""
         device = hello.get("device")
@@ -1603,6 +1678,9 @@ def make_handler(
             backend.set_region(None)
         tasks: list[asyncio.Task] = []
         try:
+            if is_control:
+                async with cleanup_lock:
+                    pass  # wait for an expired session's already-started native restoration
             await session.open_stream()
             w, h = session.size
             welcome = {
@@ -1610,6 +1688,8 @@ def make_handler(
                 "virtual": bool(backend.virtual_available()), "pad": pad_ok and is_control, "role": session.role,
                 "kbd": keyboard_layout(),
             }
+            if session.shortcuts:
+                welcome["shortcuts"] = True
             if use_udp_offer:
                 session.peer = udp.new_peer()
                 welcome["udp_port"] = udp.port
@@ -1667,7 +1747,7 @@ def make_handler(
             session.start_video()
             tasks = [
                 asyncio.create_task(receive(session)),
-                asyncio.create_task(watch_ime(ws)),
+                asyncio.create_task(watch_ime(session)),
                 asyncio.create_task(session.watch_window()),
                 asyncio.create_task(session.send_stats()),
             ]
@@ -1694,6 +1774,7 @@ def make_handler(
             # その間に同じ端末がつなぎ直しても、枠が埋まったままで視聴に回されてしまうため
             was_control = active["control"] is session
             if was_control:
+                session.release_inputs()  # release before opening the slot to a new controller
                 active["control"] = None
                 backend.set_region(None)
             for task in tasks:
@@ -1704,14 +1785,13 @@ def make_handler(
             if session.peer is not None:
                 udp.drop_peer(session.peer)
             await session.files.close()
-            session.stop_pad()  # 押したままにならないよう、全部 0 にして取り外す
             await session.stop_stream()
-            # 押したまま切れると、PCでボタンやキーが押されたままになるので、離す
-            release_held(backend, session.held)
-            if was_control:
+            if was_control and active["control"] is None:
                 if ws.close_code == 1000:
                     # iPhone の「切断」ボタン。すぐ元に戻す
-                    await run_cleanup()
+                    async with cleanup_lock:
+                        if active["control"] is None:
+                            await run_cleanup()
                     log.info("切断しました（受け取った操作: %s）", _input_summary(session))
                 else:
                     # 通信が切れた、アプリが裏に回った、など。少し待ってから戻す

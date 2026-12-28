@@ -148,6 +148,8 @@ final class VirtualControllerUIView: UIView {
     private var keyCount: [Int: Int] = [:]
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
+    private var activeTouches: Set<ObjectIdentifier> = []
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
@@ -161,6 +163,10 @@ final class VirtualControllerUIView: UIView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(appInactive),
             name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appInactive),
+            name: .duoInputBoundary, object: nil
         )
     }
 
@@ -383,12 +389,16 @@ final class VirtualControllerUIView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            apply(ObjectIdentifier(touch), scans(at: touch.location(in: self)))
+            let id = ObjectIdentifier(touch)
+            activeTouches.insert(id)
+            apply(id, scans(at: touch.location(in: self)))
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
+            let id = ObjectIdentifier(touch)
+            guard activeTouches.contains(id) else { continue }
             let p = touch.location(in: self)
             // 画面の外に出たら、離したことにする
             apply(ObjectIdentifier(touch), bounds.contains(p) ? scans(at: p) : [])
@@ -397,7 +407,9 @@ final class VirtualControllerUIView: UIView {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            apply(ObjectIdentifier(touch), [])
+            let id = ObjectIdentifier(touch)
+            guard activeTouches.remove(id) != nil else { continue }
+            apply(id, [])
         }
     }
 
@@ -436,6 +448,7 @@ final class VirtualControllerUIView: UIView {
 
     /// 押しているキーを、全部離す。見えなくなったときや、アプリが裏に回ったときに呼ぶ
     func releaseAll() {
+        activeTouches.removeAll()
         for sc in keyCount.keys {
             session?.sendScan(sc, down: false)
         }

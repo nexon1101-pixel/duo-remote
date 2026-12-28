@@ -132,6 +132,8 @@ final class VirtualGamepadUIView: UIView {
     private var touchMasks: [ObjectIdentifier: Int] = [:]
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
+    private var activeTouches: Set<ObjectIdentifier> = []
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
@@ -145,6 +147,10 @@ final class VirtualGamepadUIView: UIView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(appInactive),
             name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appInactive),
+            name: .duoInputBoundary, object: nil
         )
     }
 
@@ -467,6 +473,7 @@ final class VirtualGamepadUIView: UIView {
         let before = heldMask
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            activeTouches.insert(id)
             let p = touch.location(in: self)
             if let side = stickToStart(at: p) {
                 var s = StickState()
@@ -484,6 +491,7 @@ final class VirtualGamepadUIView: UIView {
         let before = heldMask
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            guard activeTouches.contains(id) else { continue }
             let p = touch.location(in: self)
             if let side = stickSide(of: id) {
                 updateStick(side, at: p)
@@ -499,6 +507,7 @@ final class VirtualGamepadUIView: UIView {
         let before = heldMask
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            guard activeTouches.remove(id) != nil else { continue }
             if let side = stickSide(of: id) {
                 // 離したら 0 に戻す
                 if side == .left { leftStick = StickState() } else { rightStick = StickState() }
@@ -537,6 +546,7 @@ final class VirtualGamepadUIView: UIView {
     /// 触っている分を全部離す。全部 0 の状態を送り、仮想のゲームパッドを取り外す。
     /// 見えなくなったときや、アプリが裏に回ったとき、種類を替えたときに呼ぶ
     func releaseAll() {
+        activeTouches.removeAll()
         leftStick = StickState()
         rightStick = StickState()
         touchMasks.removeAll()

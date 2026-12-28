@@ -92,3 +92,33 @@ struct ShortcutMenuItems: View {
         }
     }
 }
+
+/// Context presets reuse the labels and icons of the ordinary shortcuts. The
+/// context bar sends one guarded scan-code chord, never the ordinary VK sequence.
+extension Shortcut {
+    static func presets(for target: ShortcutTarget) -> [AppShortcutAction] {
+        func action(_ id: String, _ title: String, _ icon: String, _ mods: [Int], _ key: Int) -> AppShortcutAction {
+            // Only constants from the table below get here.
+            AppShortcutAction(id: id, title: title, icon: icon, chord: ShortcutChord(modifiers: mods, key: key)!)
+        }
+        func existing(_ value: Shortcut, _ mods: [Int], _ key: Int) -> AppShortcutAction {
+            action(value.id, value.name, value.systemImage, mods, key)
+        }
+        let ctrl = [0x1D]
+        switch target.label.lowercased() {
+        case "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe":
+            return [action("back", "戻る", "chevron.backward", [0x38], 0xE04B),
+                    action("tab", "新規タブ", "plus.square", ctrl, 0x14),
+                    action("restoreTab", "タブ復元", "arrow.uturn.backward", [0x1D,0x2A], 0x14)]
+        case "explorer.exe":
+            return [action("back", "戻る", "chevron.backward", [0x38], 0xE04B),
+                    action("rename", "名前を変更", "pencil", [], 0x3C), existing(.refresh, [], 0x3F)]
+        case "code.exe", "code - insiders.exe", "cursor.exe":
+            return [action("quickOpen", "ファイルを開く", "doc.text.magnifyingglass", ctrl, 0x19),
+                    action("searchFiles", "全文検索", "magnifyingglass", [0x1D,0x2A], 0x21),
+                    existing(.save, ctrl, 0x1F)]
+        default:
+            return [existing(.copy, ctrl, 0x2E), existing(.paste, ctrl, 0x2F), existing(.undo, ctrl, 0x2C)]
+        }
+    }
+}

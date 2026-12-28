@@ -40,9 +40,9 @@ struct GameModePanel: View {
     @ObservedObject private var physical = PhysicalController.shared
 
     /// 「…」のメニュー
-    let menuButton: AnyView
-    /// ウィンドウの一覧を開くボタン
-    let windowsButton: AnyView
+    let commonControls: AnyView
+    /// 横持ちでは中央の映像を残して、左右の操作部だけを重ねる。
+    var landscapeOverlay = false
 
     private static let toolbarHeight: CGFloat = UIMetrics.compactButtonHeight
     /// キーボードの周りの余白（上下左右の 6 ずつ）
@@ -59,6 +59,7 @@ struct GameModePanel: View {
         .animation(.spring(duration: 0.35), value: showKeyboard)
         .animation(.spring(duration: 0.35), value: showTrackpad)
         .animation(.spring(duration: 0.35), value: showController)
+        .onChange(of: preset) { _, _ in session.releaseInputBoundary() }
     }
 
     @ViewBuilder
@@ -103,7 +104,7 @@ struct GameModePanel: View {
     /// 板いっぱいのキーボード
     private func keyboardPane(in size: CGSize) -> some View {
         let fitted = keyboardSize(in: size)
-        return OverlayKeysView(session: session, layout: layout)
+        return OverlayKeysView(session: session, layout: layout, spacePadEnabled: false)
             .frame(width: fitted.width, height: fitted.height)
             .padding(6)
             .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
@@ -129,7 +130,11 @@ struct GameModePanel: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
+        .background {
+            if !landscapeOverlay {
+                Color.clear.glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
+            }
+        }
         .overlay(alignment: .bottom) {
             VStack(spacing: 2) {
                 if let text = controllerNote {
@@ -187,13 +192,12 @@ struct GameModePanel: View {
 
     /// 上の帯。切り替え、ウィンドウ、メニュー、ゲームモードを終わるボタン
     private var toolbar: some View {
-        HStack(spacing: UIMetrics.spacing) {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            commonControls
             ForEach(GameModePane.allCases) { item in
                 paneButton(item)
             }
-            Spacer()
-            windowsButton
-            menuButton
             Button {
                 gameMode = false
             } label: {
@@ -202,7 +206,9 @@ struct GameModePanel: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("ゲームモードを終わる")
+          }
         }
+        .frame(height: Self.toolbarHeight)
         .font(.callout.weight(.semibold))
         .foregroundStyle(.white)
     }
@@ -217,6 +223,7 @@ struct GameModePanel: View {
 
     /// 押した板を切り替える。コントローラは、単独だけ。キーボードとトラックパッドは、一緒に出せる（全部消すことはできない）
     private func toggle(_ item: GameModePane) {
+        session.releaseInputBoundary()
         switch item {
         case .controller:
             showController = true
