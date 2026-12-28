@@ -49,7 +49,7 @@ struct OverlayKeyboard: View {
             }
             .padding(.horizontal, 4)
             .padding(.bottom, 4)
-            .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
             .opacity(opacity)
             .frame(width: width + 8, height: height + 4)
             .position(center)

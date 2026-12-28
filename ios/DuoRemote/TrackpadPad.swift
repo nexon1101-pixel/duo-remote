@@ -30,7 +30,7 @@ struct TrackpadPad: View {
     private static let scrollStripWidth: CGFloat = 40
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous)
         ZStack {
             Color.clear
                 .glass(in: shape)

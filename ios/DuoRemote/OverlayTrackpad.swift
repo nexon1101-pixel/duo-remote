@@ -42,7 +42,7 @@ struct OverlayTrackpad: View {
                     .padding(.bottom, 6)
             }
             .padding(.horizontal, Self.sideInset)
-            .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
             .opacity(opacity)
             .frame(width: size.width + Self.sideInset * 2, height: size.height)
             .position(center)

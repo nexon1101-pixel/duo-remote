@@ -10,15 +10,24 @@ import SwiftUI
 struct DockedInput: View {
     @EnvironmentObject private var session: RemoteSession
     @AppStorage(OverlayKeyboard.layoutKey) private var layout = OverlayKeyboardLayout.us
-    @AppStorage(Self.showKeysKey) private var showKeys = false
-    @AppStorage(Self.showPadKey) private var showPad = true
+    /// 表示状態は、縦持ちと半開きで別々に覚える（DockPanelKeys）
+    @AppStorage private var showKeys: Bool
+    @AppStorage private var showPad: Bool
 
     /// 「…」のメニュー。上の画面の角に出すより、下の画面の帯にある方が、押しやすい
     let commonControls: AnyView
     let shortcutStrip: AnyView
 
-    static let showKeysKey = "dockShowKeysV2"
-    static let showPadKey = "dockShowPad"
+    init(commonControls: AnyView, shortcutStrip: AnyView, keys: DockPanelKeys) {
+        self.commonControls = commonControls
+        self.shortcutStrip = shortcutStrip
+        _showKeys = AppStorage(wrappedValue: false, keys.keys)
+        _showPad = AppStorage(wrappedValue: true, keys.pad)
+    }
+
+    /// 帯のボタンとショートカット帯を1列に並べる、下の画面の幅の下限（ポイント）。
+    /// これより狭いときは、2列に分ける
+    private static let oneRowWidth: CGFloat = 760
 
     private static let spacing: CGFloat = 8
     private static let toolbarHeight: CGFloat = UIMetrics.compactButtonHeight
@@ -32,12 +41,27 @@ struct DockedInput: View {
     private static let maxStretch: CGFloat = 1.3
 
     var body: some View {
-        VStack(spacing: 8) {
-            toolbar
-            shortcutStrip
-            GeometryReader { proxy in
-                content(in: proxy.size)
-                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+        GeometryReader { outer in
+            VStack(spacing: 8) {
+                if outer.size.width >= Self.oneRowWidth {
+                    // 幅があるときは、帯とショートカットを1列にして、トラックパッドを広く取る
+                    HStack(spacing: 8) {
+                        toolbarItems
+                            .fixedSize()
+                        shortcutStrip
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: Self.toolbarHeight)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.white)
+                } else {
+                    toolbar
+                    shortcutStrip
+                }
+                GeometryReader { proxy in
+                    content(in: proxy.size)
+                        .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+                }
             }
         }
         .animation(.spring(duration: 0.35), value: showKeys)
@@ -88,13 +112,21 @@ struct DockedInput: View {
         OverlayKeysView(session: session, layout: layout)
             .frame(width: width, height: height)
             .padding(6)
-            .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
             .transition(.move(edge: .leading).combined(with: .opacity))
     }
 
     /// 上の帯。キーボードとトラックパッドの出し入れ、IME の切り替え、メニュー、全部しまうボタン
     private var toolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
+            toolbarItems
+        }
+        .frame(height: Self.toolbarHeight)
+        .font(.callout.weight(.semibold))
+        .foregroundStyle(.white)
+    }
+
+    private var toolbarItems: some View {
           HStack(spacing: 6) {
             commonControls
             toggle(systemImage: "keyboard", isOn: $showKeys, label: "キーボード")
@@ -121,19 +153,18 @@ struct DockedInput: View {
             .buttonStyle(.plain)
             .accessibilityLabel("キーボードとトラックパッドを隠す")
           }
-        }
-        .frame(height: Self.toolbarHeight)
-        .font(.callout.weight(.semibold))
-        .foregroundStyle(.white)
     }
 
     private func toggle(systemImage: String, isOn: Binding<Bool>, label: String) -> some View {
         Button {
             session.releaseInputBoundary()
-            isOn.wrappedValue.toggle()
-            // 普段は大きいパッド。キーボードを開くときだけ面を譲り、閉じたらパッドへ。
             if label == "キーボード" {
-                showPad = !showKeys
+                // キーボードを開いてもパッドは残す。閉じて何も出ていなければ、パッドを出す
+                let next = DockPanels.toggledKeyboard(keys: showKeys, pad: showPad)
+                showKeys = next.keys
+                showPad = next.pad
+            } else {
+                isOn.wrappedValue.toggle()
             }
         } label: {
             Image(systemName: systemImage)
@@ -147,8 +178,13 @@ struct DockedInput: View {
 
 /// 入力面をしまったときの復帰ボタン。普段使うトラックパッドを表示する。
 struct DockedInputRestoreButton: View {
-    @AppStorage(DockedInput.showKeysKey) private var showKeys = false
-    @AppStorage(DockedInput.showPadKey) private var showPad = true
+    @AppStorage private var showKeys: Bool
+    @AppStorage private var showPad: Bool
+
+    init(keys: DockPanelKeys) {
+        _showKeys = AppStorage(wrappedValue: false, keys.keys)
+        _showPad = AppStorage(wrappedValue: true, keys.pad)
+    }
 
     var body: some View {
         Button {

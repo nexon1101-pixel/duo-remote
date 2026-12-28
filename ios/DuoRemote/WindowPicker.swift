@@ -311,7 +311,7 @@ struct WindowPicker: View {
 
     private func card(_ window: RemoteWindow) -> some View {
         let isCurrent = window.id == session.currentWindow?.id
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: UIMetrics.cardRadius, style: .continuous)
         let detail = detailText(window)
         return VStack(alignment: .leading, spacing: 6) {
             Color.clear

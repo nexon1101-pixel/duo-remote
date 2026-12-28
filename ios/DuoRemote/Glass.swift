@@ -92,8 +92,10 @@ enum UIMetrics {
     /// 帯の中の、丸いボタンの絵の大きさと、押せる幅
     static let barIconSize: CGFloat = 26
     static let barIconHitWidth: CGFloat = 44
-    /// 板（キーボードやトラックパッドの背景）の角の丸み
+    /// 角の丸みは3種類にそろえる。板（キーボードやトラックパッドの背景、カード）は panelRadius、
+    /// 小さいカード（ウィンドウの絵、お知らせ）は cardRadius、ボタンは Capsule にする
     static let panelRadius: CGFloat = 20
+    static let cardRadius: CGFloat = 12
 }
 
 /// 帯の中の、小さい丸いボタン（閉じる、下部に固定、フロートにする）。見た目は小さく、押せる範囲は 44 以上にする

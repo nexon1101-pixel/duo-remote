@@ -25,6 +25,15 @@ import Foundation
         check(portrait.portraitSplit(width: 0, height: 0) == nil, "未確定ジオメトリを使わない")
         check(cover.portraitSplit(width: 450, height: 680) == nil, "カバーには固定下段を作らない")
 
+        check(landscape.autoHidesControls && cover.autoHidesControls, "横持ちと外画面は操作バーを隠せる")
+        check(!portrait.autoHidesControls && !tabletop.autoHidesControls, "縦持ちと半開きは操作バーを隠さない")
+        check(portrait.dockPanelKeys != tabletop.dockPanelKeys, "縦持ちと半開きの入力面は別々に覚える")
+        check(tabletop.dockPanelKeys == .tabletop, "半開きは前の版の表示状態を引き継ぐ")
+        check(DockPanels.toggledKeyboard(keys: false, pad: true) == (true, true), "キーボードを開いてもパッドを残す")
+        check(DockPanels.toggledKeyboard(keys: true, pad: true) == (false, true), "キーボードを閉じてもパッドは残る")
+        check(DockPanels.toggledKeyboard(keys: true, pad: false) == (false, true), "キーボードを閉じて空ならパッドを出す")
+        check(DockPanels.showingKeyboard(keys: false, pad: true) == (true, true), "アプリのキーボードを選んでもパッドを残す")
+
         var ledger = HeldRemoteInputs()
         ledger.record(["t": "key", "sc": 0x1D, "d": "down"])
         ledger.record(["t": "key", "sc": 0x1D, "d": "down"])
