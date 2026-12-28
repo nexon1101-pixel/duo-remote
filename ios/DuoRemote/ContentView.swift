@@ -738,13 +738,11 @@ public struct ContentView: View {
         } else if activeGameMode {
             GameModePanel(commonControls: AnyView(commonControls), landscapeOverlay: false, hingeHeight: hingeBand)
         } else {
-            DockedInput(commonControls: AnyView(commonControls), shortcutStrip: AnyView(
-                Group {
-                    if session.supportsAppShortcuts {
-                        AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
-                    }
-                }
-            ), keys: posture.dockPanelKeys, hingeHeight: hingeBand)
+            DockedInput(commonControls: AnyView(labeledCommonControls),
+                        shortcutCard: session.supportsAppShortcuts
+                            ? AnyView(AppShortcutStrip(session: session, onEditingChange: shortcutEditing, columns: 2))
+                            : nil,
+                        keys: posture.dockPanelKeys, fitSize: fitSize, hingeHeight: hingeBand)
             // 縦持ちと半開きで覚える場所が違うので、姿勢が変わったら作り直す
             .id(posture.dockPanelKeys.keys)
         }
@@ -823,6 +821,43 @@ public struct ContentView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(session.audioOn ? "PC の音声を停止" : "PC の音声を再生")
                 menu(compact: true)
+            }
+        }
+    }
+
+    /// 半開き・縦持ちの下の段の帯に置く、文字つきの固定操作。
+    /// 前のウィンドウへの切り替えは、下の段の「開いているウィンドウ」の一覧から選べるので、ここには置かない
+    private var labeledCommonControls: some View {
+        HStack(spacing: 8) {
+            BarGroup {
+                Button {
+                    openWindows()
+                } label: {
+                    BarGroupLabel(title: "ウィンドウ", systemImage: "macwindow.on.rectangle",
+                                  active: session.viewMode == .window || session.viewMode == .desktop)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("ウィンドウを選択")
+                Button {
+                    session.releaseInputBoundary()
+                    session.requestMonitors()
+                    showingMonitors = true
+                } label: {
+                    BarGroupLabel(title: "画面", systemImage: "display.2", active: session.viewMode == .monitor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("モニターを選択")
+            }
+            BarGroup {
+                Button {
+                    audioOn.toggle()
+                } label: {
+                    BarGroupLabel(title: "音", systemImage: session.audioOn ? "speaker.wave.2.fill" : "speaker.slash",
+                                  active: session.audioOn)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(session.audioOn ? "PC の音声を停止" : "PC の音声を再生")
+                menu(compact: true, labeled: true)
             }
         }
     }
@@ -916,7 +951,7 @@ public struct ContentView: View {
 
     /// 右上の「…」のメニュー。よく使うものだけを置く。設定は、専用の画面（SettingsView）に分けた。
     /// compact のときは、半開きの下の画面の帯に置く、小さな丸いボタンにする
-    private func menu(compact: Bool = false) -> some View {
+    private func menu(compact: Bool = false, labeled: Bool = false) -> some View {
         Menu {
             if let onExitToHome {
                 Button("ホームへ戻る", systemImage: "house") {
@@ -1025,7 +1060,9 @@ public struct ContentView: View {
             Button("設定", systemImage: "slider.horizontal.3") { showingSettings = true }
             Button("切断", systemImage: "xmark.circle", role: .destructive) { session.disconnect() }
         } label: {
-            if compact {
+            if compact && labeled {
+                BarGroupLabel(title: "その他", systemImage: "ellipsis")
+            } else if compact {
                 Image(systemName: "ellipsis").modifier(BarGroupIcon())
             } else {
                 Image(systemName: "ellipsis")

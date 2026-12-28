@@ -24,6 +24,7 @@ struct SettingsView: View {
     @AppStorage("videoAboveDock") private var videoAboveDock = false
     @AppStorage("showFloatingTrackpad") private var showTrackpad = false
     @AppStorage(TrackpadCoordinator.pinchModeKey) private var trackpadPinch = "video"
+    @AppStorage(PointerMotion.speedKey) private var pointerSpeed = PointerMotion.defaultSpeed
     @AppStorage(OverlayKeyboard.opacityKey) private var overlayOpacity = 0.8
     @AppStorage(OverlayKeyboard.colorKeysKey) private var colorKeys = true
     @AppStorage(OverlayKeyboard.hapticsKey) private var keyHaptics = true
@@ -90,6 +91,17 @@ struct SettingsView: View {
                     }
                     Toggle("固定した部分を避けて映像を表示", isOn: $videoAboveDock)
                     Toggle("トラックパッドを表示", isOn: $showTrackpad)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("ポインタの速さ")
+                            Spacer()
+                            Text(String(format: "%.1f倍", PointerMotion.clampedSpeed(pointerSpeed)))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $pointerSpeed, in: PointerMotion.minSpeed...PointerMotion.maxSpeed, step: 0.1)
+                            .accessibilityLabel("ポインタの速さ")
+                    }
                     Picker("ピンチ操作", selection: $trackpadPinch) {
                         Text("映像を拡大・縮小").tag("video")
                         Text("PC 側で拡大・縮小（Ctrl+ホイール）").tag("pc")
@@ -105,7 +117,7 @@ struct SettingsView: View {
                 } header: {
                     Text("アプリ内キーボードとトラックパッド")
                 } footer: {
-                    Text("フロートは、映像の上で自由に動かせます。下部に固定すると、画面の下に並びます。「固定した部分を避けて映像を表示」をオンにすると、固定したキーボードやトラックパッドに映像が隠れません。")
+                    Text("フロートは、映像の上で自由に動かせます。下部に固定すると、画面の下に並びます。「固定した部分を避けて映像を表示」をオンにすると、固定したキーボードやトラックパッドに映像が隠れません。ポインタの速さは、トラックパッドと、キーボードのスペース長押しの両方を、同じ速さで変えます。")
                 }
 
                 Section {

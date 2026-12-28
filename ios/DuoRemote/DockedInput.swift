@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// 半開きの Duo の、下の画面。アプリのキーボードとトラックパッドを置く。
-/// 上の帯のボタンで、キーボードとトラックパッドを、それぞれ出したりしまったりできる。「…」のメニューも、この帯に置く。
+/// 半開きの Duo の、下の画面（縦持ちのときは、映像の下の段）。アプリのキーボードとトラックパッドを置く。
+/// 上の帯（半開きでは折り目の帯）に、文字つきのボタンを並べる。左は映すものと音・メニュー、右は入力面の出し入れと、配列（US / JIS）、IME。
 ///
-/// 並べ方は、下の画面の形で決める。
-/// - 縦に余りがあるとき: ノートパソコンのように、キーボードを上に、トラックパッドを下に置く。トラックパッドは、残りの高さと横幅いっぱいまで広げる
-/// - 縦が足りないとき: キーボードを左に、トラックパッドを右に置く。トラックパッドは、キーボードと同じ高さ
-/// - 片方だけのとき: その1つを、できるだけ広くする
+/// 並べ方は、出している入力面で決める（DockArrangement）。
+/// - パッドだけ: 左にパッド、右にアプリ別ショートカットと開いているウィンドウ
+/// - キーボードだけ: 上（折り目の側）にキーボード、下にショートカットと開いているウィンドウ
+/// - 両方: 上にキーボード、下の左にパッド、下の右にショートカット
 struct DockedInput: View {
     @EnvironmentObject private var session: RemoteSession
     @AppStorage(OverlayKeyboard.layoutKey) private var layout = OverlayKeyboardLayout.us
@@ -14,33 +14,31 @@ struct DockedInput: View {
     @AppStorage private var showKeys: Bool
     @AppStorage private var showPad: Bool
 
-    /// 「…」のメニュー。上の画面の角に出すより、下の画面の帯にある方が、押しやすい
+    /// 映すもの（ウィンドウ、モニター）と、音声、「…」のメニュー
     let commonControls: AnyView
-    let shortcutStrip: AnyView
+    /// アプリ別ショートカットのカード。PC が対応していないときは nil
+    let shortcutCard: AnyView?
+    /// ウィンドウの大きさを合わせる先（開いているウィンドウの一覧から映すときに使う）
+    let fitSize: CGSize
 
     /// 半開きの折り目の帯の高さ。上の帯をこの高さで置き、折り目の曲がった所を空けない。帯がないときは 0
     let hingeHeight: CGFloat
 
-    init(commonControls: AnyView, shortcutStrip: AnyView, keys: DockPanelKeys, hingeHeight: CGFloat = 0) {
+    init(commonControls: AnyView, shortcutCard: AnyView?, keys: DockPanelKeys, fitSize: CGSize, hingeHeight: CGFloat = 0) {
         self.commonControls = commonControls
-        self.shortcutStrip = shortcutStrip
+        self.shortcutCard = shortcutCard
+        self.fitSize = fitSize
         self.hingeHeight = hingeHeight
         _showKeys = AppStorage(wrappedValue: false, keys.keys)
         _showPad = AppStorage(wrappedValue: true, keys.pad)
     }
 
-    /// 帯のボタンとショートカット帯を1列に並べる、下の画面の幅の下限（ポイント）。
-    /// これより狭いときは、2列に分ける
-    private static let oneRowWidth: CGFloat = 760
-
     private static let spacing: CGFloat = 8
     private static let toolbarHeight: CGFloat = UIMetrics.compactButtonHeight
     /// キーボードの周りの余白（上下左右の 6 ずつ）
     private static let panelInset: CGFloat = 12
-    /// 縦に並べるとき、トラックパッドに残したい高さの下限（ポイント）
-    private static let minPadHeight: CGFloat = 120
-    /// 横に並べるとき、トラックパッドの幅の下限（ポイント）
-    private static let minPadWidth: CGFloat = 140
+    /// キーボードの下に残す高さの下限（ポイント）。パッドや、ショートカットのカードが使える高さ
+    private static let minLowerHeight: CGFloat = 150
     /// キーボードだけのとき、キーの縦を、自然な形から伸ばしてよい倍率
     private static let maxStretch: CGFloat = 1.3
 
@@ -48,28 +46,12 @@ struct DockedInput: View {
     private var headerHeight: CGFloat { max(hingeHeight, Self.toolbarHeight) }
 
     var body: some View {
-        GeometryReader { outer in
-            VStack(spacing: 8) {
-                if outer.size.width >= Self.oneRowWidth {
-                    // 幅があるときは、帯とショートカットを1列にして、トラックパッドを広く取る
-                    HStack(spacing: 8) {
-                        toolbarItems
-                            .fixedSize()
-                        shortcutStrip
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: headerHeight)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.white)
-                } else {
-                    toolbar
-                        .frame(height: headerHeight)
-                    shortcutStrip
-                }
-                GeometryReader { proxy in
-                    content(in: proxy.size)
-                        .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-                }
+        VStack(spacing: Self.spacing) {
+            toolbar
+                .frame(height: headerHeight)
+            GeometryReader { proxy in
+                content(in: proxy.size)
+                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
             }
         }
         .animation(.spring(duration: 0.35), value: showKeys)
@@ -78,69 +60,136 @@ struct DockedInput: View {
 
     @ViewBuilder
     private func content(in size: CGSize) -> some View {
-        let inset = Self.panelInset
         // キーボードの、横幅1に対する高さ（自然な形）
         let ratio = OverlayKeyboard.keyAspect * CGFloat(layout.rows.count) / OverlayKeyboardLayout.rowWidth
+        let side = CGFloat(DockArrangement.sideWidth(totalWidth: Double(size.width)))
 
-        if showKeys && showPad {
-            let keysWidth = max(size.width - inset, 1)
-            let keysHeight = keysWidth * ratio
-            let padHeight = size.height - keysHeight - inset - Self.spacing
-            if padHeight >= Self.minPadHeight {
-                // ノートパソコンのように、キーボードの下に、広いトラックパッド
+        switch DockArrangement.resolve(keys: showKeys, pad: showPad) {
+        case .padWithSide:
+            HStack(spacing: Self.spacing) {
+                pad
                 VStack(spacing: Self.spacing) {
-                    keyboard(width: keysWidth, height: keysHeight)
-                    TrackpadPad(send: session.send, zones: .sides)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if let shortcutCard {
+                        shortcutCard
+                        DockWindowList(fitSize: fitSize)
+                            .frame(height: min(max(size.height * 0.4, 120), 220))
+                    } else {
+                        DockWindowList(fitSize: fitSize)
+                    }
                 }
-            } else {
-                // 縦が足りないときは、横に並べる。トラックパッドは、キーボードと同じ高さ
-                let limit = size.width - inset - Self.spacing - Self.minPadWidth
-                let width = max(min(limit, (size.height - inset) / ratio), 1)
-                let height = width * ratio
-                HStack(spacing: Self.spacing) {
-                    keyboard(width: width, height: height)
-                    TrackpadPad(send: session.send, zones: .sides)
-                        .frame(maxHeight: height + inset)
-                }
+                .frame(width: side)
             }
-        } else if showKeys {
-            let heightLimit = max(size.height - inset, 1)
-            let width = max(min(size.width - inset, heightLimit / ratio), 1)
-            let height = min(width * ratio * Self.maxStretch, heightLimit)
-            keyboard(width: width, height: height)
-                .frame(maxWidth: .infinity, alignment: .center)
-        } else if showPad {
-            TrackpadPad(send: session.send, zones: .sides)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .keysAboveCards:
+            let split = DockArrangement.keyboardSplit(
+                width: Double(size.width), height: Double(size.height), ratio: Double(ratio),
+                inset: Double(Self.panelInset), spacing: Double(Self.spacing),
+                minLower: Double(Self.minLowerHeight), stretch: Double(Self.maxStretch))
+            VStack(spacing: Self.spacing) {
+                keyboard(width: CGFloat(split.keysWidth), height: CGFloat(split.keysHeight))
+                    .frame(maxWidth: .infinity)
+                HStack(spacing: Self.spacing) {
+                    if let shortcutCard {
+                        shortcutCard
+                        DockWindowList(fitSize: fitSize)
+                            .frame(width: side)
+                    } else {
+                        DockWindowList(fitSize: fitSize)
+                    }
+                }
+                .frame(height: CGFloat(split.lower))
+            }
+        case .keysAbovePad:
+            let split = DockArrangement.keyboardSplit(
+                width: Double(size.width), height: Double(size.height), ratio: Double(ratio),
+                inset: Double(Self.panelInset), spacing: Double(Self.spacing),
+                minLower: Double(Self.minLowerHeight))
+            VStack(spacing: Self.spacing) {
+                keyboard(width: CGFloat(split.keysWidth), height: CGFloat(split.keysHeight))
+                    .frame(maxWidth: .infinity)
+                HStack(spacing: Self.spacing) {
+                    pad
+                    if let shortcutCard {
+                        shortcutCard
+                            .frame(width: side)
+                    }
+                }
+                .frame(height: CGFloat(split.lower))
+            }
+        case .hidden:
+            EmptyView()
         }
+    }
+
+    /// トラックパッド。クリックの場所は、パッドの下の低い帯を、左と右に分ける（文字は出さない）
+    private var pad: some View {
+        TrackpadPad(send: session.send, zones: .bottomBand, videoSize: session.videoSize)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func keyboard(width: CGFloat, height: CGFloat) -> some View {
         OverlayKeysView(session: session, layout: layout)
-            .frame(width: width, height: height)
+            .frame(width: max(width, 1), height: max(height, 1))
             .padding(6)
             .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
-            .transition(.move(edge: .leading).combined(with: .opacity))
+            .transition(.move(edge: .top).combined(with: .opacity))
     }
 
-    /// 上の帯。キーボードとトラックパッドの出し入れ、IME の切り替え、メニュー、全部しまうボタン
+    /// 上の帯。幅が足りるときは、左右に分けて置く。足りないときは、横に送れるようにする
     private var toolbar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            toolbarItems
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                commonControls
+                Spacer(minLength: 8)
+                inputControls
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    commonControls
+                    inputControls
+                }
+            }
         }
-        .frame(height: Self.toolbarHeight)
-        .font(.callout.weight(.semibold))
         .foregroundStyle(.white)
     }
 
-    private var toolbarItems: some View {
+    /// 入力面の出し入れ（パッド、キーボード）と、配列（US / JIS）、IME
+    private var inputControls: some View {
         HStack(spacing: 8) {
-            commonControls
-            // 入力面の出し入れと、IME、全部しまうボタンを、1本の帯にまとめる
             BarGroup {
-                toggle(systemImage: "keyboard", isOn: $showKeys, label: "キーボード")
-                toggle(systemImage: "rectangle.and.hand.point.up.left", isOn: $showPad, label: "トラックパッド")
+                Button {
+                    session.releaseInputBoundary()
+                    showPad.toggle()
+                } label: {
+                    BarGroupLabel(title: "パッド", systemImage: "rectangle.and.hand.point.up.left", active: showPad)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showPad ? "トラックパッドを隠す" : "トラックパッドを表示")
+                Button {
+                    session.releaseInputBoundary()
+                    // キーボードを開いてもパッドは残す。閉じて何も出ていなければ、パッドを出す
+                    let next = DockPanels.toggledKeyboard(keys: showKeys, pad: showPad)
+                    showKeys = next.keys
+                    showPad = next.pad
+                } label: {
+                    BarGroupLabel(title: "キーボード", systemImage: "keyboard", active: showKeys)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showKeys ? "キーボードを隠す" : "キーボードを表示")
+            }
+            BarGroup {
+                if showKeys {
+                    // 今の配列を小さく出す。押すと、もう一方の配列に切り替える
+                    Button {
+                        session.releaseInputBoundary()
+                        layout = layout == .us ? .jis : .us
+                    } label: {
+                        Text(layout.label)
+                            .font(.caption.weight(.bold))
+                            .modifier(BarGroupIcon())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("キーボードの配列。今は \(layout.label)。押すと切り替え")
+                }
                 Button {
                     session.toggleIME()
                 } label: {
@@ -150,36 +199,8 @@ struct DockedInput: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("日本語入力の切り替え")
-                Button {
-                    showKeys = false
-                    showPad = false
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .modifier(BarGroupIcon())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("キーボードとトラックパッドを隠す")
             }
         }
-    }
-
-    private func toggle(systemImage: String, isOn: Binding<Bool>, label: String) -> some View {
-        Button {
-            session.releaseInputBoundary()
-            if label == "キーボード" {
-                // キーボードを開いてもパッドは残す。閉じて何も出ていなければ、パッドを出す
-                let next = DockPanels.toggledKeyboard(keys: showKeys, pad: showPad)
-                showKeys = next.keys
-                showPad = next.pad
-            } else {
-                isOn.wrappedValue.toggle()
-            }
-        } label: {
-            Image(systemName: systemImage)
-                .modifier(BarGroupIcon(active: isOn.wrappedValue))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 }
 

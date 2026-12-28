@@ -86,7 +86,7 @@ struct GameModePanel: View {
     }
 
     private var trackpadPane: some View {
-        TrackpadPad(send: session.send, zones: .sides)
+        TrackpadPad(send: session.send, zones: .sides, videoSize: session.videoSize)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 

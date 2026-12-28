@@ -155,3 +155,33 @@ struct BarGroupIcon: ViewModifier {
             .opacity(enabled ? 1 : 0.35)
     }
 }
+
+/// BarGroup の中の、文字つきのボタンの中身（半開き・縦持ちの下の段の帯）。
+/// 何のボタンかが見て分かるよう、アイコンに短い文字を添える。選んでいるときは、色を付けた下地を敷く
+struct BarGroupLabel: View {
+    let title: String
+    let systemImage: String
+    var active = false
+    var enabled = true
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .foregroundStyle(active ? Color.accentColor : Color.white)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 36)
+        .background {
+            if active { Capsule().fill(Color.accentColor.opacity(0.22)) }
+        }
+        .frame(minHeight: UIMetrics.buttonHeight)
+        .contentShape(Rectangle())
+        .opacity(enabled ? 1 : 0.35)
+    }
+}

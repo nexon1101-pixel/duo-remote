@@ -34,6 +34,22 @@ import Foundation
         check(DockPanels.toggledKeyboard(keys: true, pad: false) == (false, true), "キーボードを閉じて空ならパッドを出す")
         check(DockPanels.showingKeyboard(keys: false, pad: true) == (true, true), "アプリのキーボードを選んでもパッドを残す")
 
+        check(DockArrangement.resolve(keys: false, pad: true) == .padWithSide, "パッドだけは左にパッド、右に列")
+        check(DockArrangement.resolve(keys: true, pad: false) == .keysAboveCards, "キーボードだけは上にキーボード")
+        check(DockArrangement.resolve(keys: true, pad: true) == .keysAbovePad, "両方はキーボードが上、パッドが下")
+        check(DockArrangement.resolve(keys: false, pad: false) == .hidden, "両方しまう")
+        check(DockArrangement.sideWidth(totalWidth: 649) > 230 && DockArrangement.sideWidth(totalWidth: 649) < 240, "Duo の下の段の右の列は 233 ほど")
+        check(DockArrangement.sideWidth(totalWidth: 300) == 190 && DockArrangement.sideWidth(totalWidth: 2000) == 260, "右の列の幅の範囲")
+        let ratio = 1.05 * 5 / 15
+        let roomy = DockArrangement.keyboardSplit(width: 649, height: 480, ratio: ratio, inset: 12, spacing: 8, minLower: 140)
+        check(roomy.keysWidth == 637 && abs(roomy.keysHeight - 637 * ratio) < 0.001, "下に余りがあれば、キーボードは幅いっぱい")
+        check(abs(roomy.lower - (480 - roomy.keysHeight - 20)) < 0.001 && roomy.lower >= 140, "下にパッドの高さが残る")
+        let tight = DockArrangement.keyboardSplit(width: 649, height: 300, ratio: ratio, inset: 12, spacing: 8, minLower: 140)
+        check(abs(tight.lower - 140) < 0.001 && tight.keysWidth < 637, "狭いときはキーボードを縮めてパッドを残す")
+        let tall = DockArrangement.keyboardSplit(width: 649, height: 480, ratio: ratio, inset: 12, spacing: 8, minLower: 150, stretch: 1.3)
+        check(abs(tall.keysHeight - 637 * ratio * 1.3) < 0.001 && tall.lower >= 150, "キーボードだけのときは少し縦に伸ばす")
+        check(DockArrangement.keyboardSplit(width: 0, height: 0, ratio: ratio, inset: 12, spacing: 8, minLower: 140).keysWidth == 0, "大きさが決まる前は置かない")
+
         var ledger = HeldRemoteInputs()
         ledger.record(["t": "key", "sc": 0x1D, "d": "down"])
         ledger.record(["t": "key", "sc": 0x1D, "d": "down"])
