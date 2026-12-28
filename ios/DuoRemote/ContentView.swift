@@ -149,7 +149,7 @@ public struct ContentView: View {
             .onChange(of: session.state) { _, _ in
                 updateIdleTimer()
                 updatePhysicalController()
-                controlsHidden = false
+                controlsHidden = posture.autoHidesControls
             }
             .onChange(of: session.activeHost) { _, active in
                 guard let active else { return }
@@ -183,6 +183,9 @@ public struct ContentView: View {
                 connectForm
             }
         }
+        // つないでいる間は、iPhone の時計や電波の表示を隠す。映像の右上（タスクバーなど）に重ならないようにする
+        .statusBarHidden(session.isConnectedOrReconnecting)
+        .persistentSystemOverlays(session.isConnectedOrReconnecting ? .hidden : .automatic)
         .onAppear {
             loadToken()
             updateIdleTimer()
@@ -258,11 +261,12 @@ public struct ContentView: View {
     @ViewBuilder
     private var dockOverlay: some View {
         if let fold = dockedFold {
+            // 半開きでは、折り目の帯（曲がっている所）から始めて、上の帯のボタンをそこに置く
             dockedPanel
                 .padding(.horizontal, 10 + max(safeInsets.leading, safeInsets.trailing))
-                .padding(.top, 8)
+                .padding(.top, hingeBand > 0 ? 0 : 8)
                 .padding(.bottom, 8 + safeInsets.bottom)
-                .frame(height: max(fullSize.height - fold.maxY, 0))
+                .frame(height: max(fullSize.height - (hingeBand > 0 ? fold.minY : fold.maxY), 0))
                 .frame(maxHeight: .infinity, alignment: .bottom)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         } else if landscapeGameOverlay {
@@ -387,13 +391,12 @@ public struct ContentView: View {
 
     /// 操作バーの中身。どの姿勢でも同じ順
     private var barItems: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             commonControls
             if inputMode != .software && normalDockEdge != nil && !dockShowKeys && !dockShowPad {
                 DockedInputRestoreButton(keys: posture.dockPanelKeys)
             } else {
-                trackpadButton
-                inputButton
+                inputToggles
             }
         }
     }
@@ -406,25 +409,25 @@ public struct ContentView: View {
 
     private var hideControlsNow: Bool { controlsHidden && canAutoHideControls }
 
-    /// 操作バーを隠しているときの、戻すボタン。タスクバーの真ん中を避けて右下の角に小さく置く
+    /// 操作バーをたたんでいるときの、開くボタン。左下の角に小さく置き、映像をなるべく隠さない
     private var showControlsButton: some View {
         Button {
             controlsHidden = false
         } label: {
-            Image(systemName: "chevron.compact.up")
-                .font(.system(size: 18, weight: .semibold))
+            Image(systemName: "chevron.up")
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 52, height: 28)
-                .glass(in: Capsule(), interactive: true)
-                .frame(minWidth: 60, minHeight: 44)
+                .frame(width: 40, height: 40)
+                .glass(in: Circle(), interactive: true)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("操作バーを表示")
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.trailing, UIMetrics.edgePadding + safeInsets.trailing)
-        .padding(.bottom, max(safeInsets.bottom, 4))
-        .transition(.opacity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, UIMetrics.edgePadding + safeInsets.leading)
+        .padding(.bottom, max(safeInsets.bottom, 6))
+        .transition(.scale(scale: 0.6, anchor: .bottomLeading).combined(with: .opacity))
     }
 
     private var measuredCanvas: some View {
@@ -439,10 +442,11 @@ public struct ContentView: View {
         .animation(.spring(duration: 0.35), value: videoAreaHeight)
         .onChange(of: dockedFold) { _, _ in session.releaseInputBoundary(); refitWindow() }
         .onChange(of: videoAreaHeight) { _, _ in refitWindow() }
-        .onChange(of: posture) { _, _ in
+        .onChange(of: posture) { _, newPosture in
             session.releaseInputBoundary()
             updatePhysicalController()
-            controlsHidden = false
+            // 横持ちと外画面は、たたんだ形から始める（映像を広く見せる）
+            controlsHidden = newPosture.autoHidesControls
         }
         .onReceive(NotificationCenter.default.publisher(for: .duoVideoTouched)) { _ in
             if canAutoHideControls && !controlsHidden { controlsHidden = true }
@@ -609,6 +613,7 @@ public struct ContentView: View {
             toClipboard: sendToPCClipboard
         )
         .onAppear {
+            controlsHidden = posture.autoHidesControls
             inputMode = GCKeyboard.coalesced != nil ? .hardware : .touch
             session.setUIInputSuspended(inputBlocked || scenePhase != .active)
         }
@@ -719,13 +724,19 @@ public struct ContentView: View {
         return normalDockEdge
     }
 
+    /// 半開きの折り目の帯の高さ。下の画面の上の帯を、ここに置く。帯がないとき（縦持ちなど）は 0
+    private var hingeBand: CGFloat {
+        guard posture == .tabletop, !inlineWindowPicker, let fold = dockedFold, fold.height > 0 else { return 0 }
+        return fold.height
+    }
+
     @ViewBuilder
     private var dockedPanel: some View {
         if inlineWindowPicker {
             WindowPicker(fitSize: fitSize, onClose: { showingWindows = false })
                 .clipShape(RoundedRectangle(cornerRadius: UIMetrics.panelRadius))
         } else if activeGameMode {
-            GameModePanel(commonControls: AnyView(commonControls), landscapeOverlay: false)
+            GameModePanel(commonControls: AnyView(commonControls), landscapeOverlay: false, hingeHeight: hingeBand)
         } else {
             DockedInput(commonControls: AnyView(commonControls), shortcutStrip: AnyView(
                 Group {
@@ -733,7 +744,7 @@ public struct ContentView: View {
                         AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
                     }
                 }
-            ), keys: posture.dockPanelKeys)
+            ), keys: posture.dockPanelKeys, hingeHeight: hingeBand)
             // 縦持ちと半開きで覚える場所が違うので、姿勢が変わったら作り直す
             .id(posture.dockPanelKeys.keys)
         }
@@ -768,47 +779,56 @@ public struct ContentView: View {
     }
 
     /// 固定操作は常に同じ順。アプリ連動の列とは分け、前面が変わっても位置を動かさない。
+    /// 映すもの（ウィンドウ、前のウィンドウ、モニター）と、音声とメニューを、それぞれ1本の帯にまとめる
     private var commonControls: some View {
-        HStack(spacing: 6) {
-            Button {
-                openWindows()
-            } label: {
-                Image(systemName: "macwindow.on.rectangle")
-                    .modifier(BarButtonLabel(tint: session.viewMode == .window || session.viewMode == .desktop ? .accentColor : .white, compact: true))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("ウィンドウを選択")
-            Button {
-                if let previous = session.previousWindow {
-                    WindowPicker.open(previous, session: session, fitSize: fitSize)
+        HStack(spacing: 8) {
+            BarGroup {
+                Button {
+                    openWindows()
+                } label: {
+                    Image(systemName: "macwindow.on.rectangle")
+                        .modifier(BarGroupIcon(active: session.viewMode == .window || session.viewMode == .desktop))
                 }
-            } label: {
-                Image(systemName: "arrow.triangle.swap")
-                    .modifier(BarButtonLabel(tint: .white, compact: true))
+                .buttonStyle(.plain)
+                .accessibilityLabel("ウィンドウを選択")
+                Button {
+                    if let previous = session.previousWindow {
+                        WindowPicker.open(previous, session: session, fitSize: fitSize)
+                    }
+                } label: {
+                    Image(systemName: "arrow.triangle.swap")
+                        .modifier(BarGroupIcon(enabled: canSwapWindow))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSwapWindow)
+                .accessibilityLabel("前のウィンドウに切り替え")
+                Button {
+                    session.releaseInputBoundary()
+                    session.requestMonitors()
+                    showingMonitors = true
+                } label: {
+                    Image(systemName: "display.2")
+                        .modifier(BarGroupIcon(active: session.viewMode == .monitor))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("モニターを選択")
             }
-            .buttonStyle(.plain)
-            .disabled(session.previousWindow == nil || session.previousWindow?.id == session.currentWindow?.id)
-            .accessibilityLabel("前のウィンドウに切り替え")
-            Button {
-                session.releaseInputBoundary()
-                session.requestMonitors()
-                showingMonitors = true
-            } label: {
-                Image(systemName: "display.2")
-                    .modifier(BarButtonLabel(tint: session.viewMode == .monitor ? .accentColor : .white, compact: true))
+            BarGroup {
+                Button {
+                    audioOn.toggle()
+                } label: {
+                    Image(systemName: session.audioOn ? "speaker.wave.2.fill" : "speaker.slash")
+                        .modifier(BarGroupIcon(active: session.audioOn))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(session.audioOn ? "PC の音声を停止" : "PC の音声を再生")
+                menu(compact: true)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("モニターを選択")
-            Button {
-                audioOn.toggle()
-            } label: {
-                Image(systemName: session.audioOn ? "speaker.wave.2.fill" : "speaker.slash")
-                    .modifier(BarButtonLabel(tint: session.audioOn ? .accentColor : .white, compact: true))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(session.audioOn ? "PC の音声を停止" : "PC の音声を再生")
-            menu(compact: true)
         }
+    }
+
+    private var canSwapWindow: Bool {
+        session.previousWindow != nil && session.previousWindow?.id != session.currentWindow?.id
     }
 
     private func openWindows() {
@@ -817,40 +837,39 @@ public struct ContentView: View {
         showingWindows = true
     }
 
-    /// トラックパッドを出す・しまうボタン（重ねて出す形）
-    private var trackpadButton: some View {
-        Button {
-            showTrackpad.toggle()
-        } label: {
-            Image(systemName: "rectangle.and.hand.point.up.left")
-                .modifier(BarButtonLabel(tint: showTrackpad ? Color.accentColor : .white))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(showTrackpad ? "トラックパッドを隠す" : "トラックパッドを表示")
-    }
-
-    /// 右下のボタン。iPhoneのキーボードを出す・しまう。PCのIMEの状態も見せる
-    private var inputButton: some View {
-        Button {
-            switch inputMode {
-            case .software, .overlay: inputMode = .touch
-            default: inputMode = keyboardKind == .software ? .software : .overlay
+    /// 入力面の出し入れ。トラックパッドとキーボードを1本の帯にまとめる。
+    /// キーボードは、触る方式（タッチ）のときも、キーボードの絵で出す
+    private var inputToggles: some View {
+        BarGroup {
+            Button {
+                showTrackpad.toggle()
+            } label: {
+                Image(systemName: "rectangle.and.hand.point.up.left")
+                    .modifier(BarGroupIcon(active: showTrackpad))
             }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: inputMode == .software || inputMode == .overlay
-                      ? "keyboard.chevron.compact.down" : inputMode.systemImage)
-                    .contentTransition(.symbolEffect(.replace))
-                if inputMode != .touch, let on = session.imeOn {
-                    Text(on ? "あ" : "A")
-                        .font(.callout.bold())
-                        .frame(width: 22, height: 22)
-                        .background(on ? Color.accentColor : Color.white.opacity(0.2), in: Circle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(showTrackpad ? "トラックパッドを隠す" : "トラックパッドを表示")
+            Button {
+                switch inputMode {
+                case .software, .overlay: inputMode = .touch
+                default: inputMode = keyboardKind == .software ? .software : .overlay
                 }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard")
+                    if inputMode != .touch, let on = session.imeOn {
+                        Text(on ? "あ" : "A")
+                            .font(.caption.bold())
+                            .frame(width: 20, height: 20)
+                            .background(on ? Color.accentColor : Color.white.opacity(0.2), in: Circle())
+                            .foregroundStyle(.white)
+                    }
+                }
+                .modifier(BarGroupIcon(active: inputMode == .software || inputMode == .overlay))
             }
-            .modifier(BarButtonLabel(tint: .white))
+            .buttonStyle(.plain)
+            .accessibilityLabel(inputMode == .software || inputMode == .overlay ? "キーボードを隠す" : "キーボードを表示")
         }
-        .buttonStyle(.plain)
     }
 
     private static let autoChoice = "auto"
@@ -1007,7 +1026,7 @@ public struct ContentView: View {
             Button("切断", systemImage: "xmark.circle", role: .destructive) { session.disconnect() }
         } label: {
             if compact {
-                Image(systemName: "ellipsis").glassCircle(size: UIMetrics.compactButtonHeight)
+                Image(systemName: "ellipsis").modifier(BarGroupIcon())
             } else {
                 Image(systemName: "ellipsis")
                     .glassCircle(size: UIMetrics.buttonHeight)

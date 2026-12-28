@@ -1,7 +1,7 @@
 name: iOS candidate test
 on:
   push:
-    branches: [audit/duo-ui-redesign, claude/ui-modern]
+    branches: [audit/duo-ui-redesign, claude/ui-modern, claude/ui-polish]
 
 permissions:
   contents: read

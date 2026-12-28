@@ -65,16 +65,10 @@ struct TrackpadPad: View {
         .contentShape(shape)
     }
 
-    /// カーソルを動かす部分（アイコンと、タッチを受け取る面）
+    /// カーソルを動かす部分（タッチを受け取る面）。面そのものがパッドなので、大きな絵は置かない
     private var movePad: some View {
         HStack(spacing: 0) {
-            ZStack {
-                Image(systemName: "rectangle.and.hand.point.up.left")
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(.white.opacity(0.18))
-                    .allowsHitTesting(false)
-                TrackpadSurface(send: send)
-            }
+            TrackpadSurface(send: send)
             // 右端は、1本指でスクロールする細い帯。2本指のスクロールが難しい、小さいパッドでも使える
             divider(vertical: true)
             ScrollStrip(send: send)
@@ -82,10 +76,12 @@ struct TrackpadPad: View {
         }
     }
 
+    /// 区切りは、端まで引かず、薄く短くする
     private func divider(vertical: Bool) -> some View {
         Rectangle()
-            .fill(Color.white.opacity(0.14))
+            .fill(Color.white.opacity(0.08))
             .frame(width: vertical ? 1 : nil, height: vertical ? nil : 1)
+            .padding(vertical ? .vertical : .horizontal, 18)
     }
 }
 
@@ -269,14 +265,16 @@ private struct ClickZones: View {
         HStack(spacing: 0) {
             ClickZone(button: "left", send: send)
             Rectangle()
-                .fill(Color.white.opacity(0.14))
+                .fill(Color.white.opacity(0.08))
                 .frame(width: 1)
+                .padding(.vertical, 10)
             ClickZone(button: "right", send: send)
         }
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.white.opacity(0.14))
+                .fill(Color.white.opacity(0.08))
                 .frame(height: 1)
+                .padding(.horizontal, 18)
         }
     }
 }
@@ -292,7 +290,7 @@ private struct ClickZone: View {
 
     var body: some View {
         Rectangle()
-            .fill(pressed ? Color.accentColor.opacity(0.28) : Color.clear)
+            .fill(pressed ? Color.accentColor.opacity(0.28) : Color.white.opacity(0.025))
             .overlay {
                 // 左右が分かるように、薄いアイコンを出す。押している間は、明るくして色を付ける
                 Image(systemName: button == "left" ? "cursorarrow.click" : "contextualmenu.and.cursorarrow")
