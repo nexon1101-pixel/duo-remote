@@ -46,6 +46,8 @@ jobs:
           set -eu
           swiftc -parse-as-library ios/DuoRemote/PostureLayout.swift ios/DuoRemote/HeldRemoteInputs.swift tests/ios/InputLayoutChecks.swift -o "$RUNNER_TEMP/input-layout-check"
           "$RUNNER_TEMP/input-layout-check"
+          swiftc -parse-as-library ios/DuoRemote/PadOutputState.swift tests/ios/PadOutputChecks.swift -o "$RUNNER_TEMP/pad-output-check"
+          "$RUNNER_TEMP/pad-output-check"
           swiftc -parse-as-library ios/DuoRemote/SpacePadGesture.swift tests/ios/SpacePadGestureChecks.swift -o "$RUNNER_TEMP/space-pad-check"
           "$RUNNER_TEMP/space-pad-check"
           swiftc -parse-as-library ios/DuoRemote/AppShortcutModel.swift tests/ios/AppShortcutContractChecks.swift -o "$RUNNER_TEMP/shortcut-check"

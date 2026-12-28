@@ -662,12 +662,25 @@ class Session:
         except Exception:  # 切れかけている
             pass
 
-    def stop_pad(self) -> None:
-        """状態を全部 0 にして、取り外す。何度呼んでもよい。"""
+    def clear_pad_pending(self) -> None:
         if self._pad_timer is not None:
             self._pad_timer.cancel()
             self._pad_timer = None
         self._pad_pending = None
+        self._pad_last = 0.0
+
+    def neutral_pad(self) -> None:
+        """姿勢・入力面の変更。既存のコントローラーを保ち、押下と遅延更新だけを解除する。"""
+        self.clear_pad_pending()
+        if self._pad is not None:
+            try:
+                self._pad.reset()
+            except Exception:
+                log.exception("仮想のゲームパッドの中立化に失敗しました")
+
+    def stop_pad(self) -> None:
+        """状態を全部 0 にして、取り外す。何度呼んでもよい。"""
+        self.clear_pad_pending()
         pad, self._pad = self._pad, None
         for task in list(self._pad_tasks):
             task.cancel()
@@ -915,9 +928,12 @@ class Session:
         # 入力（INPUT_TYPES、pad、pad_off）と、知らない形式は、静かに捨てる
         return True
 
-    def release_inputs(self):
+    def release_inputs(self, *, disconnect=False):
         release_held(self.backend, self.held)
-        self.stop_pad()
+        if disconnect:
+            self.stop_pad()
+        else:
+            self.neutral_pad()
 
     def context_args(self):
         return self.window, self.monitor["name"] if self.monitor else None
@@ -1591,7 +1607,7 @@ def make_handler(
         if old is not None:
             old.taken_over = True
             old.taken_over_same_device = same_device
-            old.release_inputs()  # before the new controller can press a key
+            old.release_inputs(disconnect=True)  # before the new controller can press a key
         active["control"] = requester
         requester.role = "control"
         cancel_cleanup()  # 戻す予定があったら、引き継ぎ先が続きから使う
@@ -1690,6 +1706,8 @@ def make_handler(
             }
             if session.shortcuts:
                 welcome["shortcuts"] = True
+            if hello.get("neutral_release") is True:
+                welcome["neutral_release"] = True
             if use_udp_offer:
                 session.peer = udp.new_peer()
                 welcome["udp_port"] = udp.port
@@ -1774,7 +1792,7 @@ def make_handler(
             # その間に同じ端末がつなぎ直しても、枠が埋まったままで視聴に回されてしまうため
             was_control = active["control"] is session
             if was_control:
-                session.release_inputs()  # release before opening the slot to a new controller
+                session.release_inputs(disconnect=True)  # release before opening the slot to a new controller
                 active["control"] = None
                 backend.set_region(None)
             for task in tasks:

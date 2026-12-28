@@ -150,7 +150,10 @@ def test_real_control_channel_app_target_mode_refresh_and_input_release(monkeypa
                 await synchronized(ws)
                 assert b.calls.count(("scan", 29, False)) == 2  # chord once + explicit release once
                 assert b.calls.count(("button", "left", False, None, None)) == 1
-                assert pad.calls.count(("reset",)) == 1 and pad.calls.count(("close",)) == 1
+                assert pad.calls.count(("reset",)) == 2
+                assert pad.calls.count(("connect",)) == 1 and ("close",) not in pad.calls
+            # An actual disconnect still detaches exactly once.
+        assert pad.calls.count(("close",)) == 1
     asyncio.run(run())
 
 
@@ -270,4 +273,40 @@ def test_reconnect_waits_for_expired_grace_restore_before_new_inputs(monkeypatch
                     assert (await ready)["role"] == "control"
             finally:
                 allow_restore.set()
+    asyncio.run(run())
+
+
+def test_release_inputs_neutralizes_pending_pad_without_detach(monkeypatch):
+    monkeypatch.setattr(server_mod, "PAD_MIN_INTERVAL_SEC", 0.25)
+    async def run():
+        b = NullInput()
+        made = []
+        def factory():
+            p = gamepad.FakePad()
+            made.append(p)
+            return p
+        handler = make_handler(Settings(token=TOKEN), b, lambda *a: FakeStream(),
+                               pad_factory=factory, pad_probe=(True, None))
+        async with serve(handler, "127.0.0.1", 0) as server:
+            async with connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}") as ws:
+                await ws.send(hello(shortcuts=True, neutral_release=True))
+                assert (await recv_until(ws, "welcome"))["neutral_release"] is True
+                await send(ws, "pad", lx=1.0, b=1)
+                await recv_until(ws, "pad_state")
+                await send(ws, "pad", lx=-1.0, b=2)  # queued within rate limit
+                await send(ws, "release_inputs")
+                await synchronized(ws)
+                assert len(made) == 1
+                pad = made[0]
+                assert pad.calls[-1] == ("reset",)
+                await asyncio.sleep(0.30)  # the cancelled pending input never reappears
+                assert len(pad.updates) == 1
+                await send(ws, "pad", b=4)
+                await synchronized(ws)
+                assert len(made) == 1 and pad.updates[-1][0] == 4
+                assert pad.calls.count(("connect",)) == 1 and ("close",) not in pad.calls
+                await send(ws, "pad_off")
+                await synchronized(ws)
+                assert pad.calls.count(("close",)) == 1 and pad.calls[-2] == ("reset",)
+            assert pad.calls.count(("close",)) == 1
     asyncio.run(run())

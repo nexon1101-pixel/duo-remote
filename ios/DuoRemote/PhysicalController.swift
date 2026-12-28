@@ -118,11 +118,10 @@ final class PhysicalController: ObservableObject {
         if inUse, let gp = current?.extendedGamepad { push(gp) }
     }
 
-    /// 全部 0 を送って、仮想のゲームパッドを取り外す。振動も止める
+    /// 全部0に戻し、振動を止める。物理コントローラを交換したり入力面を隠しても仮想デバイスは保持する。
     private func release() {
         stopRumble()
-        session?.sendPad(buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0)
-        session?.sendPadOff()
+        session?.neutralizePad()
     }
 
     // MARK: 振動

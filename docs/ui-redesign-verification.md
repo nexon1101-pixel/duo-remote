@@ -13,7 +13,7 @@
 Linuxでできる検証：
 - サーバー：`cd server && python -m pytest -q`
 - Swiftの構文：`swift-frontend -parse ios/DuoRemote/*.swift`
-- ネイティブSwiftの純モデルの実行：`tests/ios/` の3ファイル先頭に記載したコマンド（AppleのSDKは不要）。
+- ネイティブSwiftの純モデルの実行：`tests/ios/` の4ファイル先頭に記載したコマンド（AppleのSDKは不要）。
 
 候補専用CIはDuoBoxに候補ソースを組み込み、実際のDuoBox/DuoBoxDebugをXcodeで署名なしビルドする。latestリリースやDuoBoxリポジトリを変更しない。
 Windowsの画面操作、iPhone Duoのタッチ・折り目通知、各姿勢の操作感は実機が必要。純モデル・構文検査やサーバーの模擬入力だけで確認済みにはしない。
