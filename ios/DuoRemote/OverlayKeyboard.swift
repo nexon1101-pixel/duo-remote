@@ -212,6 +212,7 @@ struct BottomKeyboard: View {
 struct OverlayKeysView: UIViewRepresentable {
     let session: RemoteSession
     let layout: OverlayKeyboardLayout
+    var spacePadEnabled = true
     /// IME の状態が変わったら、キーの表示（あ / A）を描き直すために、ここで見ておく
     @EnvironmentObject private var observed: RemoteSession
     /// キーの色分け（設定で切り替える）
@@ -223,6 +224,7 @@ struct OverlayKeysView: UIViewRepresentable {
         let view = OverlayKeysUIView()
         view.session = session
         view.layout = layout
+        view.spacePadEnabled = spacePadEnabled
         view.imeOn = observed.imeOn
         view.colorKeys = colorKeys
         view.hapticsOn = haptics
@@ -231,6 +233,7 @@ struct OverlayKeysView: UIViewRepresentable {
 
     func updateUIView(_ uiView: OverlayKeysUIView, context: Context) {
         uiView.session = session
+        uiView.spacePadEnabled = spacePadEnabled
         uiView.imeOn = observed.imeOn
         uiView.colorKeys = colorKeys
         uiView.hapticsOn = haptics
@@ -252,7 +255,17 @@ struct OverlayKeysView: UIViewRepresentable {
 /// - 2回続けてたたく: 固定。もう一度たたくまで、押したまま
 /// - Win だけは、1回たたくと、Windowsキーを押して離す（スタートメニュー）
 final class OverlayKeysUIView: UIView {
-    weak var session: RemoteSession?
+    weak var session: RemoteSession? {
+        willSet { if session !== newValue { releaseAll() } }
+    }
+    var spacePadEnabled = true {
+        didSet { if spacePadEnabled != oldValue { releaseAll() } }
+    }
+    private var spacePad = SpacePadGesture<ObjectIdentifier>()
+    private var spaceHold: Task<Void, Never>?
+    private var scrollRemainder = CGPoint.zero
+    private var laidOutSize = CGSize.zero
+    private static let spaceScan = 0x39
     /// PC の IME の状態（あ / A のキーに出す）。変わったら描き直す
     var imeOn: Bool? {
         didSet { if imeOn != oldValue { setNeedsDisplay() } }
@@ -266,6 +279,7 @@ final class OverlayKeysUIView: UIView {
     var layout: OverlayKeyboardLayout = .us {
         didSet {
             releaseAll()
+            frames.removeAll()
             setNeedsLayout()
             setNeedsDisplay()
         }
@@ -304,7 +318,17 @@ final class OverlayKeysUIView: UIView {
         isOpaque = false
         backgroundColor = .clear
         contentMode = .redraw
+        NotificationCenter.default.addObserver(self, selector: #selector(inputBoundary(_:)),
+                                               name: .duoInputBoundary, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appInactive(_:)),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
     }
+
+    @objc private func inputBoundary(_ note: Notification) {
+        guard let sender = note.object as? RemoteSession, session === sender else { return }
+        releaseAll()
+    }
+    @objc private func appInactive(_ note: Notification) { releaseAll() }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -317,6 +341,10 @@ final class OverlayKeysUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if bounds.size != laidOutSize {
+            if laidOutSize != .zero { releaseAll() }
+            laidOutSize = bounds.size
+        }
         let rows = layout.rows
         guard !rows.isEmpty else { return }
         let unit = bounds.width / OverlayKeyboardLayout.rowWidth
@@ -419,7 +447,7 @@ final class OverlayKeysUIView: UIView {
                 small = key.label
             } else {
                 main = key.label
-                small = key.shiftLabel
+                small = spacePadEnabled && key.sc == Self.spaceScan ? "長押し: パッド" : key.shiftLabel
             }
             let isSymbol = main.count == 1 && !(main.first?.isLetter ?? true) && !(main.first?.isNumber ?? true)
             let font = isSymbol ? symbolFont : mainFont
@@ -431,6 +459,13 @@ final class OverlayKeysUIView: UIView {
             } else {
                 drawLabel(main, font: font, color: .white, in: box)
             }
+            if spacePad.engaged {
+                UIColor(white: 0, alpha: 0.72).setFill()
+                keyPath.fill()
+            }
+        }
+        if spacePad.engaged {
+            drawLabel("トラックパッド  ·  離すと入力に戻る", font: mainFont, color: .white, in: bounds)
         }
     }
 
@@ -446,15 +481,70 @@ final class OverlayKeysUIView: UIView {
 
     // MARK: 触る
 
+    private func padPoint(_ touch: UITouch) -> SpacePadPoint {
+        let p = touch.location(in: self)
+        return SpacePadPoint(x: Double(p.x), y: Double(p.y))
+    }
+
+    private func emitSpaceTap() {
+        session?.sendScan(Self.spaceScan, down: true)
+        session?.sendScan(Self.spaceScan, down: false)
+    }
+
+    private func armSpaceHold(_ id: ObjectIdentifier) {
+        spaceHold?.cancel()
+        spaceHold = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(SpacePadGesture<ObjectIdentifier>.holdSeconds)) } catch { return }
+            guard !Task.isCancelled, let self, self.window != nil,
+                  self.spacePad.holdElapsed(id) else { return }
+            self.showSpacePad()
+        }
+    }
+
+    private func showSpacePad() {
+        if hapticsOn { haptic.impactOccurred() }
+        setNeedsDisplay()
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
-            guard let pos = key(at: touch.location(in: self)) else { continue }
+        guard let session, session.state == .connected, !session.isViewer else { return }
+        // UIKit may batch simultaneous beginnings in an unordered Set. Process
+        // modifiers first in a chord and never arm Space in such a batch.
+        let ordered = touches.sorted {
+            func rank(_ touch: UITouch) -> Int {
+                guard let p = key(at: touch.location(in: self)) else { return 2 }
+                return layout.rows[p.row][p.col].modifier == nil ? 1 : 0
+            }
+            return rank($0) < rank($1)
+        }
+        for touch in ordered {
             let id = ObjectIdentifier(touch)
-            touchKeys[id] = pos
+            let wasEngaged = spacePad.engaged
+            if spacePad.join(id, at: padPoint(touch), time: touch.timestamp) {
+                // If the hold deadline elapsed while the main queue was busy,
+                // the additional finger belongs to the pad, not the keyboard.
+                if !wasEngaged {
+                    spaceHold?.cancel()
+                    spaceHold = nil
+                    showSpacePad()
+                }
+                scrollRemainder = .zero
+                continue
+            }
+            guard let pos = key(at: touch.location(in: self)) else { continue }
+            if spacePad.owner != nil && !spacePad.engaged {
+                spaceHold?.cancel()
+                spaceHold = nil
+                if spacePad.interruptPendingTap() { emitSpaceTap() }
+            }
             let key = layout.rows[pos.row][pos.col]
+            let eligible = spacePadEnabled && touches.count == 1 && touchKeys.isEmpty && modifiers.isEmpty
+            touchKeys[id] = pos
             if hapticsOn { haptic.impactOccurred() }
-            if key.ime {
-                session?.toggleIME()
+            if key.sc == Self.spaceScan && spacePad.arm(id, at: padPoint(touch), time: touch.timestamp, eligible: eligible) {
+                armSpaceHold(id)
+            } else if key.ime {
+                session.toggleIME()
             } else if let m = key.modifier {
                 modifierDown(m, sc: key.sc)
             } else {
@@ -464,9 +554,55 @@ final class OverlayKeysUIView: UIView {
         setNeedsDisplay()
     }
 
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let changes = Dictionary(uniqueKeysWithValues: touches.map { (ObjectIdentifier($0), padPoint($0)) })
+        if let time = touches.map(\.timestamp).max(), spacePad.owner != nil, !spacePad.engaged {
+            _ = spacePad.moved(changes)
+            if spacePad.advance(to: time) {
+                spaceHold?.cancel()
+                spaceHold = nil
+                showSpacePad()
+            }
+            // The last sample while pending forms the initial pad position;
+            // don't replay movement that happened during the long-press wait.
+            return
+        }
+        guard let motion = spacePad.moved(changes), let session,
+              session.state == .connected, !session.isViewer, bounds.width > 0 else { return }
+        switch motion {
+        case .move(let d):
+            let width = Double(bounds.width * TrackpadCoordinator.referenceWidthFactor)
+            let size = session.videoSize
+            let aspect = size.width > 0 && size.height > 0 ? size.height / size.width : TrackpadCoordinator.videoAspect
+            session.send(["t": "move_rel", "dx": d.x / width, "dy": d.y / (width * Double(aspect))])
+        case .scroll(let d):
+            let scale = TouchInput.wheelSubdivisions / TouchInput.pointsPerWheelStep
+            scrollRemainder.x -= CGFloat(d.x) * scale
+            scrollRemainder.y += CGFloat(d.y) * scale
+            let dx = scrollRemainder.x.rounded(.towardZero), dy = scrollRemainder.y.rounded(.towardZero)
+            scrollRemainder.x -= dx
+            scrollRemainder.y -= dy
+            if dx != 0 || dy != 0 {
+                session.send(["t": "scroll", "dx": Double(dx / TouchInput.wheelSubdivisions),
+                              "dy": Double(dy / TouchInput.wheelSubdivisions)])
+            }
+        }
+    }
+
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            if spacePad.owner == id {
+                spaceHold?.cancel()
+                spaceHold = nil
+            }
+            let result = spacePad.end(id, at: padPoint(touch), time: touch.timestamp)
+            if result != .ordinary {
+                touchKeys.removeValue(forKey: id)
+                scrollRemainder = .zero
+                if result == .tapSpace { emitSpaceTap() }
+                continue
+            }
             guard let pos = touchKeys.removeValue(forKey: id) else { continue }
             let key = layout.rows[pos.row][pos.col]
             if let m = key.modifier {
@@ -479,7 +615,9 @@ final class OverlayKeysUIView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        touchesEnded(touches, with: event)
+        // Cancellation is not a tap: never synthesize Space, a standalone
+        // Win key, or a sticky modifier while the system takes the touches.
+        releaseAll()
     }
 
     private func modifierDown(_ m: OverlayModifier, sc: Int?) {
@@ -569,6 +707,11 @@ final class OverlayKeysUIView: UIView {
 
     /// 押しているキーを、全部離す。閉じたときや、配列を替えたときに呼ぶ
     func releaseAll() {
+        spaceHold?.cancel()
+        spaceHold = nil
+        spacePad.reset()
+        scrollRemainder = .zero
+        lastTap.removeAll()
         for (_, pressed) in touchScans {
             pressed.repeating.cancel()
             session?.sendScan(pressed.sc, down: false)

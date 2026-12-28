@@ -6,10 +6,13 @@ Windowsでは SendInput を使う。Windows以外（テストなど）では、
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 import sys
 import time
 
-from .virtual_display import VirtualDisplay, VirtualDisplayError, list_monitors
+from .placements import PlacementStore
+from .virtual_display import VirtualDisplay, VirtualDisplayError, list_monitors, monitor_of
 
 log = logging.getLogger(__name__)
 
@@ -65,35 +68,23 @@ class _BringMixin:
     """ウィンドウを仮想モニターに持ってきて、あとで元の位置に戻す。
     持ってくる前の位置は、持ってくるたびに上書きせず、最初の1回だけ覚える。"""
 
-    _brought: dict
+    def bring_window(self, wid, rect):
+        return self.placements.change(wid, True, lambda: self.place_window(wid, rect))
 
-    def bring_window(self, wid: int, rect: tuple[int, int, int, int]) -> bool:
-        """ウィンドウを rect（x, y, 幅, 高さ。デスクトップ上の位置）に移す。"""
-        if wid not in self._brought:
-            placement = self.window_placement(wid)
-            if placement is None:
-                return False
-            self._brought[wid] = placement
-        return self.place_window(wid, rect)
+    def fit_and_remember(self, wid, w, h, area):
+        return self.placements.change(wid, False, lambda: self.fit_window(wid, w, h, area))
 
     def restore_brought(self) -> list[int]:
-        """持ってきたウィンドウを、すべて元の位置に戻す。戻したウィンドウの番号を返す。"""
-        restored = []
-        for wid, placement in list(self._brought.items()):
-            try:
-                self.restore_window(wid, placement)
-                restored.append(wid)
-            except Exception:  # 閉じられたウィンドウなど。ほかは続ける
-                log.exception("ウィンドウを元に戻せませんでした: %s", wid)
-        self._brought.clear()
-        return restored
+        return self.placements.restore()
 
     def brought_windows(self) -> list[int]:
-        return list(self._brought)
+        # A fitted physical window is not a window brought to the virtual monitor.
+        return self.placements.virtual_windows()
 
     def shutdown(self) -> None:
         """サーバーを止めるとき。持ってきたウィンドウを戻し、仮想ディスプレイを無効に戻す。"""
         self.restore_brought()
+        self.placements.close()
         try:
             self.virtual_off()
         except VirtualDisplayError as e:
@@ -107,14 +98,15 @@ class _BringMixin:
 class NullInput(_BringMixin):
     """Windows以外・テスト用。呼ばれた内容を記録するだけ。"""
 
-    def __init__(self, size: tuple[int, int] = (1920, 1080)) -> None:
+    def __init__(self, size: tuple[int, int] = (1920, 1080), *, placement_path: Path | None = None) -> None:
         self.calls: list[tuple] = []
         self._size = size
         self._ime = False
         self.region: tuple[int, int, int, int] | None = None
         # テストで使うウィンドウ。id -> {"title", "app", "rect": (x, y, 幅, 高さ), "minimized"}
         self.windows: dict[int, dict] = {}
-        self._brought: dict = {}
+        self.placements = PlacementStore(self, placement_path)
+        self.foreground_id: int | None = None
         # 仮想ディスプレイ。installed が True のとき、virtual_on で、主モニターの右に仮想モニターが出る
         self.virtual_installed = False
         self.virtual_enabled = False
@@ -195,10 +187,46 @@ class NullInput(_BringMixin):
         self.windows[wid]["rect"] = rect
         return True
 
-    def restore_window(self, wid: int, placement: dict) -> None:
+    def restore_window(self, wid: int, placement: dict) -> bool:
         self.calls.append(("restore", wid))
-        if wid in self.windows:
-            self.windows[wid]["rect"] = placement["rect"]
+        if wid not in self.windows:
+            return False
+        self.windows[wid]["rect"] = tuple(placement["rect"])
+        self.windows[wid]["minimized"] = placement["minimized"]
+        return True
+
+    def placement_mark(self, wid):
+        return self.windows.get(wid, {}).get("_duo_mark", 0)
+
+    def mark_placement(self, wid, mark):
+        if wid not in self.windows:
+            return False
+        self.windows[wid]["_duo_mark"] = mark
+        return True
+
+    def unmark_placement(self, wid, mark):
+        if self.placement_mark(wid) == mark:
+            self.windows[wid].pop("_duo_mark", None)
+
+    def foreground_context(self, target, monitor):
+        wid = self.foreground_id
+        row = self.windows.get(wid)
+        if not row or not row.get("app") or (target is not None and wid != target):
+            return "", None
+        if target is None:
+            found = monitor_of(row["rect"], self.monitors())
+            if not found or not (found["name"] == monitor if monitor else found["primary"]):
+                return "", None
+        return row["app"].lower(), wid
+
+    def app_shortcut(self, expected, target, monitor, chord):
+        if self.foreground_context(target, monitor) != expected:
+            return False
+        for sc in chord:
+            self.key_scan(sc, True)
+        for sc in reversed(chord):
+            self.key_scan(sc, False)
+        return True
 
     def list_windows(self) -> list[dict]:
         return [
@@ -222,6 +250,7 @@ class NullInput(_BringMixin):
         self.calls.append(("focus", wid))
         w = self.windows.get(wid)
         if w is not None:
+            self.foreground_id = wid
             w["minimized"] = False
         return w is not None
 
@@ -742,9 +771,9 @@ if sys.platform == "win32":
             except (OSError, AttributeError):
                 pass
 
-    def _send(inputs: list) -> None:
+    def _send(inputs: list) -> int:
         if not inputs:
-            return
+            return 0
         arr = (INPUT * len(inputs))(*inputs)
         sent = user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
         if sent != len(inputs):
@@ -753,6 +782,8 @@ if sys.platform == "win32":
                 "SendInput が一部しか通りませんでした（%d/%d、エラー %d）",
                 sent, len(inputs), ctypes.get_last_error(),
             )
+
+        return sent
 
     def _mouse(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
         i = INPUT(type=INPUT_MOUSE)
@@ -833,13 +864,29 @@ if sys.platform == "win32":
             wid, None, x - pad_l, y - pad_t, w + pad_l + pad_r, h + pad_t + pad_b, SWP_NOZORDER | SWP_NOACTIVATE,
         ))
 
+    from .virtual_display import MONITORINFOEXW, MONITORINFOF_PRIMARY
+
+    user32.MonitorFromWindow.argtypes = (wt.HWND, wt.DWORD)
+    user32.MonitorFromWindow.restype = wt.HMONITOR
+    user32.GetMonitorInfoW.argtypes = (wt.HMONITOR, ctypes.POINTER(MONITORINFOEXW))
+    user32.GetPropW.argtypes = (wt.HWND, wt.LPCWSTR)
+    user32.GetPropW.restype = wt.HANDLE
+    user32.SetPropW.argtypes = (wt.HWND, wt.LPCWSTR, wt.HANDLE)
+    user32.SetPropW.restype = wt.BOOL
+    user32.RemovePropW.argtypes = (wt.HWND, wt.LPCWSTR)
+    user32.RemovePropW.restype = wt.HANDLE
+    user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    _PLACEMENT_PROPERTY = "DuoRemote.WindowPlacement.v1"
+
     class WinInput(_BringMixin):
         """主モニターを対象にした入力。set_region で範囲を決めると、座標はその範囲が基準になる。"""
 
         def __init__(self) -> None:
             _make_dpi_aware()
             self.region: tuple[int, int, int, int] | None = None
-            self._brought: dict = {}
+            home = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+            self.placements = PlacementStore(self, home / "DuoRemote" / "window-placements.json")
             self._vd = VirtualDisplay()
             self._virtual_installed: bool | None = None  # 調べた結果を覚えておく（調べるのに1秒ほどかかる）
             self._cursor_checks = 0
@@ -892,7 +939,25 @@ if sys.platform == "win32":
             wp.length = ctypes.sizeof(WINDOWPLACEMENT)
             if not user32.GetWindowPlacement(wid, ctypes.byref(wp)):
                 return None
-            return {"wp": wp}
+            r = wp.rcNormalPosition
+            return {"flags": wp.flags, "show": wp.showCmd, "min": [wp.ptMinPosition.x, wp.ptMinPosition.y],
+                    "max": [wp.ptMaxPosition.x, wp.ptMaxPosition.y], "rect": [r.left, r.top, r.right, r.bottom]}
+
+        def placement_mark(self, wid):
+            if not user32.IsWindow(wid):
+                return 0
+            ctypes.set_last_error(0)
+            mark = user32.GetPropW(wid, _PLACEMENT_PROPERTY)
+            if not mark and ctypes.get_last_error() == 5:
+                raise PermissionError("window property access denied")
+            return mark or 0
+
+        def mark_placement(self, wid, mark):
+            return bool(user32.SetPropW(wid, _PLACEMENT_PROPERTY, mark))
+
+        def unmark_placement(self, wid, mark):
+            if self.placement_mark(wid) == mark:
+                user32.RemovePropW(wid, _PLACEMENT_PROPERTY)
 
         def place_window(self, wid: int, rect: tuple[int, int, int, int]) -> bool:
             if not user32.IsWindow(wid):
@@ -902,9 +967,54 @@ if sys.platform == "win32":
             x, y, w, h = rect
             return _set_visible_rect(wid, x, y, w, h)
 
-        def restore_window(self, wid: int, placement: dict) -> None:
-            if user32.IsWindow(wid):
-                user32.SetWindowPlacement(wid, ctypes.byref(placement["wp"]))
+        def restore_window(self, wid: int, placement: dict) -> bool:
+            if not user32.IsWindow(wid):
+                return False
+            wp = WINDOWPLACEMENT(ctypes.sizeof(WINDOWPLACEMENT), placement["flags"], placement["show"],
+                                 wt.POINT(*placement["min"]), wt.POINT(*placement["max"]), wt.RECT(*placement["rect"]))
+            return bool(user32.SetWindowPlacement(wid, ctypes.byref(wp)))
+
+        def foreground_context(self, target, monitor):
+            wid = user32.GetForegroundWindow()
+            if not wid or (target is not None and wid != target):
+                return "", None
+            if target is None:
+                hmon = user32.MonitorFromWindow(wid, 0)  # RETURN_NULL if off screen
+                info = MONITORINFOEXW()
+                info.cbSize = ctypes.sizeof(info)
+                if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                    return "", None
+                if not (info.szDevice == monitor if monitor else info.dwFlags & MONITORINFOF_PRIMARY):
+                    return "", None
+            app = _app_name(wid).lower()
+            return (app, wid) if app and user32.GetForegroundWindow() == wid else ("", None)
+
+        def app_shortcut(self, expected, target, monitor, chord):
+            # Do not release a modifier already held on the PC, or add a physical key to the chord.
+            keys = [user32.MapVirtualKeyW(sc, 3) for sc in chord]
+            if not all(keys) or any(user32.GetAsyncKeyState(vk) & 0x8000
+                                    for vk in {*keys, 0x10, 0x11, 0x12, 0x5B, 0x5C}):
+                return False
+            events = [(sc, True) for sc in chord] + [(sc, False) for sc in reversed(chord)]
+
+            def event(sc, down):
+                flags = KEYEVENTF_SCANCODE | (KEYEVENTF_EXTENDEDKEY if sc >> 8 == 0xe0 else 0)
+                return _key(0, sc & 0xff, flags | (0 if down else KEYEVENTF_KEYUP))
+
+            inputs = [event(sc, down) for sc, down in events]
+            if self.foreground_context(target, monitor) != expected:
+                return False
+            sent = _send(inputs)  # One native batch: never refocus an application to force delivery.
+            if sent != len(inputs):
+                held = []
+                for sc, down in events[:sent]:
+                    if down:
+                        held.append(sc)
+                    else:
+                        held.remove(sc)
+                _send([event(sc, False) for sc in reversed(held)])
+                return False
+            return True
 
         def screen_size(self) -> tuple[int, int]:
             return user32.GetSystemMetrics(SM_CXSCREEN), user32.GetSystemMetrics(SM_CYSCREEN)

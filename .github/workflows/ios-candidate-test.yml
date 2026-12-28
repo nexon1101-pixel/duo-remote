@@ -1,0 +1,69 @@
+name: iOS candidate test
+on:
+  push:
+    branches: [audit/duo-ui-redesign]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: nexon1101-pixel/duo-box
+          path: host
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: nexon1101-pixel/DuoFlick
+          path: host/vendor/DuoFlick
+          persist-credentials: false
+      - name: Select Xcode and use the exact candidate
+        run: |
+          set -eu
+          best=$(ls -d /Applications/Xcode_[0-9]*.app | sort -V | tail -1)
+          test -n "$best"
+          sudo xcode-select -s "$best/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          test "$(printf '%s\n' 27.1 "$sdk" | sort -V | head -1)" = "27.1"
+          mkdir -p host/vendor/duo-remote
+          rsync -a --exclude=.git candidate/ host/vendor/duo-remote/
+          git -C candidate rev-parse HEAD HEAD^{tree}
+          git -C host rev-parse HEAD
+          git -C host/vendor/DuoFlick rev-parse HEAD
+      - name: Native Swift regression checks
+        working-directory: candidate
+        run: |
+          set -eu
+          swiftc -parse-as-library ios/DuoRemote/PostureLayout.swift ios/DuoRemote/HeldRemoteInputs.swift tests/ios/InputLayoutChecks.swift -o "$RUNNER_TEMP/input-layout-check"
+          "$RUNNER_TEMP/input-layout-check"
+          swiftc -parse-as-library ios/DuoRemote/PadOutputState.swift tests/ios/PadOutputChecks.swift -o "$RUNNER_TEMP/pad-output-check"
+          "$RUNNER_TEMP/pad-output-check"
+          swiftc -parse-as-library ios/DuoRemote/SpacePadGesture.swift tests/ios/SpacePadGestureChecks.swift -o "$RUNNER_TEMP/space-pad-check"
+          "$RUNNER_TEMP/space-pad-check"
+          swiftc -parse-as-library ios/DuoRemote/AppShortcutModel.swift tests/ios/AppShortcutContractChecks.swift -o "$RUNNER_TEMP/shortcut-check"
+          "$RUNNER_TEMP/shortcut-check"
+      - name: Install XcodeGen
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Generate DuoBox project
+        working-directory: host/ios
+        run: xcodegen generate
+      - name: Build both iPhone app schemes without signing or publishing
+        working-directory: host/ios
+        run: |
+          set -o pipefail
+          for scheme in DuoBox DuoBoxDebug; do
+            xcodebuild -project DuoBox.xcodeproj -scheme "$scheme" -configuration Release \
+              -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build 2>&1 | tee "build-$scheme.log" || exit 1
+          done

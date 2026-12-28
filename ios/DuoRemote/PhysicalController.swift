@@ -17,6 +17,7 @@ final class PhysicalController: ObservableObject {
     /// ゲームパッドで、PC に送ってよい
     private var inUse = false
     private var current: GCController?
+    private var waitingForNeutral = false
 
     // 振動
     private var engine: CHHapticEngine?
@@ -45,6 +46,8 @@ final class PhysicalController: ObservableObject {
         self.session = session
         guard inUse != self.inUse else { return }
         self.inUse = inUse
+        waitingForNeutral = true
+        if inUse, let gp = current?.extendedGamepad { push(gp) }
         if !inUse { release() }
     }
 
@@ -60,14 +63,16 @@ final class PhysicalController: ObservableObject {
             release()
         }
         current = pad
+        waitingForNeutral = true
         pad?.extendedGamepad?.valueChangedHandler = { [weak self] gamepad, _ in
             Task { @MainActor in self?.push(gamepad) }
         }
+        if inUse, let gp = pad?.extendedGamepad { push(gp) }
     }
 
     /// コントローラの状態を読んで、PC に送る。取れない項目は 0
     private func push(_ gamepad: GCExtendedGamepad) {
-        guard inUse, let session else { return }
+        guard inUse, let session, current?.extendedGamepad === gamepad else { return }
         var buttons = 0
         func add(_ bit: Int, _ pressed: Bool?) {
             if pressed == true { buttons |= bit }
@@ -87,6 +92,15 @@ final class PhysicalController: ObservableObject {
         add(0x2000, gamepad.buttonB.isPressed)
         add(0x4000, gamepad.buttonX.isPressed)
         add(0x8000, gamepad.buttonY.isPressed)
+        // 境界をまたいで押されたままの物理パッドは、いったん中立になるまで送らない。
+        if waitingForNeutral {
+            let axes = [gamepad.leftThumbstick.xAxis.value, gamepad.leftThumbstick.yAxis.value,
+                        gamepad.rightThumbstick.xAxis.value, gamepad.rightThumbstick.yAxis.value,
+                        gamepad.leftTrigger.value, gamepad.rightTrigger.value]
+            guard buttons == 0, axes.allSatisfy({ abs($0) <= 0.08 }) else { return }
+            waitingForNeutral = false
+            return
+        }
         // yAxis は、上が正（プロトコルと同じ）
         session.sendPad(
             buttons: buttons,
@@ -96,11 +110,18 @@ final class PhysicalController: ObservableObject {
         )
     }
 
-    /// 全部 0 を送って、仮想のゲームパッドを取り外す。振動も止める
+    /// 姿勢や入力面が切り替わったら、古い物理入力を中立にしてから新しい入力を受け取る。
+    func requireNeutral(session: RemoteSession) {
+        guard self.session === session else { return }
+        waitingForNeutral = true
+        release()
+        if inUse, let gp = current?.extendedGamepad { push(gp) }
+    }
+
+    /// 全部0に戻し、振動を止める。物理コントローラを交換したり入力面を隠しても仮想デバイスは保持する。
     private func release() {
         stopRumble()
-        session?.sendPad(buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0)
-        session?.sendPadOff()
+        session?.neutralizePad()
     }
 
     // MARK: 振動

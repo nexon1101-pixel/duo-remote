@@ -149,6 +149,10 @@ async def run(args: argparse.Namespace) -> None:
     watchdog.start(asyncio.get_running_loop())
     # 仮想ディスプレイのドライバーが入っているかを、先に調べておく（調べるのに1秒ほどかかる）
     virtual = await asyncio.to_thread(backend.virtual_available)
+    # Recover only marked surviving windows; restore before disabling a leftover virtual display.
+    restored = await asyncio.to_thread(backend.restore_brought)
+    if restored:
+        log.info("前回のウィンドウ配置を復元しました（%d個）", len(restored))
     if virtual and await asyncio.to_thread(backend.virtual_cleanup_leftover):
         # 前回、サーバーが後片付けをせずに止められると、有効のまま残る。使っていないときは無効、が決まり
         print("前回から有効のまま残っていた仮想ディスプレイを、無効に戻しました")

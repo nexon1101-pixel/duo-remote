@@ -10,6 +10,12 @@ struct WindowPicker: View {
 
     /// ウィンドウの大きさを合わせる先（映像を出している範囲のポイント数）
     let fitSize: CGSize
+    /// 半開きなど、下の操作面に埋め込んだ場合の終了。シートでは環境のdismissを使う。
+    var onClose: (() -> Void)? = nil
+
+    private func closePicker() {
+        if let onClose { onClose() } else { dismiss() }
+    }
 
     @AppStorage("fitWindow") private var fitWindow = true
     @AppStorage("toVirtual") private var toVirtual = true
@@ -53,6 +59,89 @@ struct WindowPicker: View {
     private var bringing: Bool { session.viewMode == .desktop }
 
     var body: some View {
+        if onClose != nil {
+            embeddedPicker
+        } else {
+            sheetPicker
+        }
+    }
+
+    /// 下画面ではナビゲーション・シートを重ねず、同じカード／リストを直接使う。
+    /// 上の映像は連続表示され、選択後は呼び出し元の操作面だけに戻る。
+    private var embeddedPicker: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button(action: closePicker) {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("閉じる")
+                TextField("ウィンドウを検索", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                Picker("表示", selection: $style) {
+                    Image(systemName: "square.grid.2x2").tag("grid").accessibilityLabel("プレビュー")
+                    Image(systemName: "list.bullet").tag("list").accessibilityLabel("リスト")
+                }.pickerStyle(.segmented).frame(width: 90)
+                Button {
+                    session.requestWindows()
+                } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                }.accessibilityLabel("更新")
+            }
+            ScrollView {
+                if session.windows.isEmpty {
+                    if session.isLoadingWindows {
+                        ProgressView().frame(maxWidth: .infinity)
+                    } else {
+                        Text("ウィンドウがありません").frame(maxWidth: .infinity)
+                    }
+                } else if shownWindows.isEmpty {
+                    Text("一致するウィンドウはありません").foregroundStyle(.secondary)
+                } else if isGrid {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                        ForEach(shownWindows) { window in
+                            Button {
+                                choose(window)
+                                closePicker()
+                            } label: { card(window) }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(shownWindows) { window in
+                            Button {
+                                choose(window)
+                                closePicker()
+                            } label: { row(window) }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if session.viewMode != .screen {
+                    Button {
+                        session.showScreen()
+                        closePicker()
+                    } label: { Label("メイン画面を表示", systemImage: "display") }
+                }
+                if !bringing {
+                    if session.virtualAvailable {
+                        Toggle("仮想画面に移動して表示", isOn: $toVirtual)
+                    }
+                    Toggle("ウィンドウサイズを画面に合わせる", isOn: $fitWindow)
+                        .disabled(session.virtualAvailable && toVirtual)
+                }
+            }
+            .refreshable { session.requestWindows() }
+        }
+        .padding(8)
+        .background(.regularMaterial)
+        .onAppear { requestThumbs() }
+        .onChange(of: session.isLoadingWindows) { _, loading in
+            if !loading { requestThumbs() }
+        }
+        .onChange(of: style) { _, _ in requestThumbs() }
+    }
+
+    private var sheetPicker: some View {
         NavigationStack {
             List {
                 // 小さい絵の並びのときは、ウィンドウがあれば、見出しも絵の方に付ける
@@ -74,7 +163,7 @@ struct WindowPicker: View {
                         ForEach(shownWindows) { window in
                             Button {
                                 choose(window)
-                                dismiss()
+                                closePicker()
                             } label: {
                                 row(window)
                             }
@@ -97,7 +186,7 @@ struct WindowPicker: View {
                             ForEach(shownWindows) { window in
                                 Button {
                                     choose(window)
-                                    dismiss()
+                                    closePicker()
                                 } label: {
                                     card(window)
                                 }
@@ -114,7 +203,7 @@ struct WindowPicker: View {
                     Section {
                         Button {
                             session.showScreen()
-                            dismiss()
+                            closePicker()
                         } label: {
                             Label("メイン画面を表示", systemImage: "display")
                         }
@@ -144,7 +233,7 @@ struct WindowPicker: View {
             .onChange(of: style) { _, _ in requestThumbs() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる") { dismiss() }
+                    Button("閉じる") { closePicker() }
                 }
                 ToolbarItem(placement: .principal) {
                     Picker("表示", selection: $style) {
@@ -169,7 +258,7 @@ struct WindowPicker: View {
         if session.virtualAvailable && toVirtual {
             return "選択したウィンドウを仮想画面に移動して表示します。切断すると元の位置に戻ります。"
         }
-        return "選択したウィンドウのサイズを、この画面の縦横比に合わせて変更します。"
+        return "選択したウィンドウのサイズを、この画面の縦横比に合わせて変更します。切断すると元の位置と大きさに戻ります（対応サーバー）。"
     }
 
     private func choose(_ window: RemoteWindow) {

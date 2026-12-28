@@ -69,36 +69,12 @@ struct PadStatus: Equatable {
     let reason: String?
 }
 
-/// ゲームパッドの状態。0.001 より細かい違いは、同じとみなす
-struct PadSnapshot: Equatable {
-    let buttons: Int
-    let lx: Double
-    let ly: Double
-    let rx: Double
-    let ry: Double
-    let lt: Double
-    let rt: Double
-
-    static let zero = PadSnapshot(buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0)
-
-    init(buttons: Int, lx: Double, ly: Double, rx: Double, ry: Double, lt: Double, rt: Double) {
-        func q(_ v: Double) -> Double {
-            guard v.isFinite else { return 0 }
-            return (v * 1000).rounded() / 1000
-        }
-        self.buttons = buttons
-        self.lx = q(lx)
-        self.ly = q(ly)
-        self.rx = q(rx)
-        self.ry = q(ry)
-        self.lt = q(lt)
-        self.rt = q(rt)
-    }
-}
 
 extension Notification.Name {
     /// ゲームが、ゲームパッドを振動させた。userInfo の "l"、"r"（Double、0.0〜1.0）。両方 0 なら止める
     static let duoRumble = Notification.Name("duoRumble")
+    /// 姿勢や操作面を変える前に、古いジェスチャー・キー繰り返しを終了させる。
+    static let duoInputBoundary = Notification.Name("duoInputBoundary")
 }
 
 @MainActor
@@ -187,17 +163,24 @@ public final class RemoteSession: ObservableObject {
     @Published private(set) var padState: PadStatus?
     /// ゲームパッドを送ってよい（PC に部品があり、作れなかったと言われていない）
     var padUsable: Bool { padAvailable && padState?.available != false }
-    /// 最後に送ったゲームパッドの状態と、その時刻。同じ状態は送らない。1秒に120回まで
-    private var lastPad = PadSnapshot.zero
-    private var lastPadSentAt: CFTimeInterval = 0
-    /// 間引いたため、まだ送っていない最後の状態
-    private var pendingPad: PadSnapshot?
+    /// 送信済み・間引き中の状態を、デバイスの生存状態と一緒に管理する。
+    private var padOutput = PadOutputState()
     private var padFlushTask: Task<Void, Never>?
-    /// サーバーに仮想のゲームパッドがある（pad を送って、pad_off をまだ送っていない）
-    private var padSent = false
     private var padNoticeShown = false
     /// PCのIMEがオンか。サーバーが知らせてこないときはnil
     @Published private(set) var imeOn: Bool?
+    /// 実際に入力を受けられる前面アプリ。古いサーバー・選択中の窓と不一致は nil。
+    @Published private(set) var shortcutTarget: ShortcutTarget?
+    @Published private(set) var supportsAppShortcuts = false
+    /// 一時候補の旧サーバーは release_inputs でパッドを外す場合がある。
+    /// 明示的に中立化による解放を知らせるサーバーにだけ送る。
+    private var supportsNeutralRelease = false
+    private var switchingDisplay = false
+    /// 旧サーバーでも確実に離すため、送信した押下を接続ごとに覚える。
+    private var heldInputs = HeldRemoteInputs()
+    private var releasingInput = false
+    /// ローカルの一覧・ショートカット登録などに入力するときにPCへ漏らさない。
+    private var uiInputSuspended = false
     /// 往復の時間（ミリ秒）。ping を送ってから pong が来るまで
     /// 往復の時間は、数秒おきに変わる。session の @Published にすると、そのたびに session を見ている画面
     /// すべてが作り直され、開いているメニューが更新されてスクロールが戻る。専用の入れ物に分ける
@@ -276,6 +259,7 @@ public final class RemoteSession: ObservableObject {
     /// 最初の候補でつながらなければ、すぐ次の候補を試す
     func connect(hosts: [String], port: Int, token: String, quality: VideoQuality) {
         disconnect()
+        uiInputSuspended = false
         errorMessage = nil
         self.quality = quality
         autoQuality = nil
@@ -324,7 +308,7 @@ public final class RemoteSession: ObservableObject {
         self.task = task
         task.resume()
 
-        var hello: [String: Any] = ["t": "hello", "v": 1, "token": target.token, "client": "ios", "device": Self.deviceID]
+        var hello: [String: Any] = ["t": "hello", "v": 1, "token": target.token, "client": "ios", "device": Self.deviceID, "shortcuts": true, "neutral_release": true]
         // つなぎ直しのときは、自動で下げた画質のまま始める
         hello.merge((autoQuality?.current ?? quality).helloFields) { _, new in new }
         // H.265 は、同じ画質で通信量が H.264 の半分くらい。この端末が速く読めて、設定でオフにしていなければ、先に頼む
@@ -500,6 +484,8 @@ public final class RemoteSession: ObservableObject {
     }
 
     private func close(code: URLSessionWebSocketTask.CloseCode) {
+        releaseInputBoundary()
+        sendPadOff() // 実際の切断なので、仮想ゲームパッドも取り外す。
         receiveTask?.cancel()
         receiveTask = nil
         connectWatchdog?.cancel()
@@ -585,15 +571,16 @@ public final class RemoteSession: ObservableObject {
         padState = nil
         padFlushTask?.cancel()
         padFlushTask = nil
-        pendingPad = nil
-        lastPad = .zero
-        lastPadSentAt = 0
-        padSent = false
+        _ = padOutput.detach()
         padNoticeShown = false
     }
 
     private func resetView() {
         imeOn = nil
+        shortcutTarget = nil
+        supportsAppShortcuts = false
+        supportsNeutralRelease = false
+        switchingDisplay = false
         windows = []
         isLoadingWindows = false
         windowThumbs = [:]
@@ -603,6 +590,43 @@ public final class RemoteSession: ObservableObject {
         isLoadingMonitors = false
         noticeTask?.cancel()
         notice = nil
+    }
+
+    // MARK: - 入力の境界
+
+    /// 先に各入力面の認識中のタッチと繰り返しを止め、残った押下を離す。
+    /// 旧版サーバーでも通常の up と pad のゼロ状態で解放。姿勢変更でデバイスを外さない。
+    func releaseInputBoundary() {
+        guard !releasingInput else { return }
+        releasingInput = true
+        defer { releasingInput = false }
+        NotificationCenter.default.post(name: .duoInputBoundary, object: self)
+        PhysicalController.shared.requireNeutral(session: self)
+        for message in heldInputs.takeReleases() { transmit(message) }
+        neutralizePad()
+        if supportsNeutralRelease && !isViewer { transmit(["t": "release_inputs"]) }
+    }
+
+    func setUIInputSuspended(_ suspended: Bool) {
+        guard suspended != uiInputSuspended else { return }
+        if suspended { releaseInputBoundary() }
+        uiInputSuspended = suspended
+    }
+
+    /// 送信を開始した後に古いアプリ用ボタンを押せないようにする。
+    private func beginDisplaySwitch() {
+        releaseInputBoundary()
+        shortcutTarget = nil
+        switchingDisplay = true
+    }
+
+    /// アプリ連動の組み合わせはサーバーで実際の前面を再照合する。
+    func sendAppShortcut(_ chord: ShortcutChord, to target: ShortcutTarget) {
+        guard state == .connected, !isViewer, supportsAppShortcuts,
+              !switchingDisplay, shortcutTarget == target,
+              viewMode != .window || currentWindow?.id == target.windowID else { return }
+        send(["t": "app_shortcut", "app_id": target.appID, "window_id": target.windowID,
+              "mods": chord.modifiers, "sc": chord.key])
     }
 
     // MARK: - キーと文字
@@ -632,60 +656,55 @@ public final class RemoteSession: ObservableObject {
 
     // MARK: - ゲームパッド
 
-    /// 送る頻度の上限（1秒に120回）
-    private static let padMinInterval: CFTimeInterval = 1.0 / 120.0
-
-    /// ゲームパッドの今の状態を送る。ボタンはビット（docs/protocol.md の「ゲームパッド」）、
-    /// スティックは -1.0〜1.0（ly、ry は上が正）、トリガーは 0.0〜1.0。
-    /// 同じ状態は続けて送らない。頻度が高いときは間引き、最後の状態はあとで必ず送る
+    /// ゲームパッドの状態は1秒120回まで。入力境界のゼロだけは間引かず送る。
     func sendPad(buttons: Int, lx: Double, ly: Double, rx: Double, ry: Double, lt: Double, rt: Double) {
-        guard padUsable else { return }
+        guard padUsable, state == .connected, !isViewer, !uiInputSuspended else { return }
         let snapshot = PadSnapshot(buttons: buttons, lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt)
-        if snapshot == lastPad && pendingPad == nil { return }
-        let now = CACurrentMediaTime()
-        let wait = lastPadSentAt + Self.padMinInterval - now
-        if wait <= 0 {
+        switch padOutput.enqueue(snapshot, at: CACurrentMediaTime()) {
+        case .none:
+            break
+        case .send(let next):
             padFlushTask?.cancel()
             padFlushTask = nil
-            pendingPad = nil
-            transmitPad(snapshot, at: now)
-            return
-        }
-        // 間引く。最後の状態だけ覚えておき、間隔があいたら送る
-        pendingPad = snapshot
-        guard padFlushTask == nil else { return }
-        padFlushTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(wait))
-            guard !Task.isCancelled, let self else { return }
-            self.padFlushTask = nil
-            if let pending = self.pendingPad {
-                self.pendingPad = nil
-                self.transmitPad(pending, at: CACurrentMediaTime())
+            transmitPad(next)
+        case .wait(let delay):
+            guard padFlushTask == nil else { return }
+            padFlushTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                self.padFlushTask = nil
+                if let pending = self.padOutput.flush(at: CACurrentMediaTime()) {
+                    self.transmitPad(pending)
+                }
             }
         }
     }
 
-    private func transmitPad(_ snapshot: PadSnapshot, at time: CFTimeInterval) {
-        lastPadSentAt = time
-        guard snapshot != lastPad else { return }
-        lastPad = snapshot
-        padSent = true
-        send([
+    private func transmitPad(_ snapshot: PadSnapshot) {
+        // 中立化の現在状態は、UIの入力抑止中もサーバーへ届ける。
+        guard !isViewer else { return }
+        transmit([
             "t": "pad", "b": snapshot.buttons,
             "lx": snapshot.lx, "ly": snapshot.ly, "rx": snapshot.rx, "ry": snapshot.ry,
             "lt": snapshot.lt, "rt": snapshot.rt,
         ])
     }
 
-    /// 仮想のゲームパッドを取り外す。送っていない状態は捨てる。pad を送っていなければ、何もしない
-    func sendPadOff() {
+    /// 表示・姿勢・入力面の切替。既存デバイスの中立化だけを行い、予約された古い入力は取り消す。
+    func neutralizePad() {
         padFlushTask?.cancel()
         padFlushTask = nil
-        pendingPad = nil
-        lastPad = .zero
-        guard padSent else { return }
-        padSent = false
-        send(["t": "pad_off"])
+        if let zero = padOutput.neutralize(at: CACurrentMediaTime()) {
+            transmitPad(zero)
+        }
+    }
+
+    /// ゲームパッドを明示的に無効化するか、実際に切断するときだけ仮想デバイスを外す。
+    func sendPadOff() {
+        neutralizePad()
+        if padOutput.detach(), !isViewer {
+            transmit(["t": "pad_off"])
+        }
     }
 
     // MARK: - クリップボード
@@ -785,6 +804,7 @@ public final class RemoteSession: ObservableObject {
     /// ウィンドウ1つだけを表示する。fitがあれば、ウィンドウの大きさをその縦横比に変える（iPhoneの画面のポイント数）。
     /// toVirtual が true なら、ウィンドウを仮想画面に移して、そこで映す（fit は、仮想画面の縦横比を決めるのに使う）
     func showWindow(_ window: RemoteWindow, fit: CGSize?, toVirtual: Bool = false) {
+        beginDisplaySwitch()
         lastDisplay = .window(window, fit: fit, toVirtual: toVirtual)
         var message: [String: Any] = ["t": "mode", "mode": "window", "id": window.id]
         addFit(fit, to: &message)
@@ -797,6 +817,7 @@ public final class RemoteSession: ObservableObject {
 
     /// 仮想画面（仮想ディスプレイ）全体を表示する。fit の縦横比に近い解像度にする
     func showDesktop(fit: CGSize?) {
+        beginDisplaySwitch()
         lastDisplay = .desktop(fit: fit)
         var message: [String: Any] = ["t": "mode", "mode": "desktop"]
         addFit(fit, to: &message)
@@ -806,22 +827,26 @@ public final class RemoteSession: ObservableObject {
 
     /// モニター1つ全体を表示する
     func showMonitor(_ monitor: RemoteMonitor) {
+        beginDisplaySwitch()
         lastDisplay = .monitor(monitor)
         send(["t": "mode", "mode": "monitor", "id": monitor.id])
     }
 
     func showScreen() {
+        beginDisplaySwitch()
         lastDisplay = nil
         send(["t": "mode", "mode": "screen"])
     }
 
     /// ウィンドウを、仮想画面に持ってくる（表示は、そのまま）。切断すると、元の位置に戻る
     func bringWindow(_ window: RemoteWindow) {
+        releaseInputBoundary()
         send(["t": "bring", "id": window.id])
     }
 
     /// 持ってきたウィンドウを、すべて元の位置に戻す
     func restoreWindows() {
+        releaseInputBoundary()
         send(["t": "restore"])
     }
 
@@ -869,6 +894,17 @@ public final class RemoteSession: ObservableObject {
     /// 入力などの制御メッセージを送る。呼んだ順にサーバーへ届く。
     /// 送れなかった場合は、受信の側で切断として扱われるので、ここでは何もしない。
     func send(_ object: [String: Any]) {
+        guard state == .connected, task != nil else { return }
+        // 入力は視聴側からは送らず、旧い接続の押下も記録しない。
+        let kind = object["t"] as? String
+        if ["key", "button", "pad", "move", "move_rel", "scroll", "text", "ime", "app_shortcut"].contains(kind ?? "") {
+            if isViewer || uiInputSuspended { return }
+        }
+        heldInputs.record(object)
+        transmit(object)
+    }
+
+    private func transmit(_ object: [String: Any]) {
         guard state == .connected, let task,
               let data = try? JSONSerialization.data(withJSONObject: object) else { return }
         task.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
@@ -900,11 +936,17 @@ public final class RemoteSession: ObservableObject {
             virtualAvailable = json["virtual"] as? Bool ?? false
             padAvailable = json["pad"] as? Bool ?? false
             role = json["role"] as? String ?? "control"
+            supportsAppShortcuts = json["shortcuts"] as? Bool ?? false
+            supportsNeutralRelease = json["neutral_release"] as? Bool ?? false
+            shortcutTarget = nil
+            switchingDisplay = false
             // 重ねキーボードの表示を、つないだ PC のキーボード配列に合わせる
             if let kbd = json["kbd"] as? String, let pcLayout = OverlayKeyboardLayout(rawValue: kbd) {
                 UserDefaults.standard.set(pcLayout.rawValue, forKey: OverlayKeyboard.layoutKey)
             }
             let reconnected = state == .reconnecting
+            // 受信待ちに触れたキーやパッドの繰り返しを、新しい接続へ持ち込まない。
+            releaseInputBoundary()
             welcomed = true
             lastGoodIndex = hostIndex
             if let hosts = target?.hosts, hosts.indices.contains(hostIndex) {
@@ -992,6 +1034,17 @@ public final class RemoteSession: ObservableObject {
             }
         case "ime_state":
             imeOn = json["on"] as? Bool
+        case "foreground_app":
+            // 通信で遅れてきた以前の前面情報は、表示切替の応答まで使わない。
+            if supportsAppShortcuts, !isViewer, !switchingDisplay,
+               let app = json["app_id"] as? String, ShortcutTarget.validAppID(app),
+               let id = json["window_id"] as? Int, id > 0,
+               viewMode != .window || id == currentWindow?.id {
+                let target = ShortcutTarget(appID: app, label: json["label"] as? String ?? app, windowID: id)
+                if shortcutTarget != target { shortcutTarget = target }
+            } else if shortcutTarget != nil {
+                shortcutTarget = nil
+            }
         case "windows":
             let list = json["list"] as? [[String: Any]] ?? []
             windows = list.compactMap { item in
@@ -1029,6 +1082,8 @@ public final class RemoteSession: ObservableObject {
                 windowThumbMissing.insert(id)
             }
         case "mode":
+            switchingDisplay = false
+            shortcutTarget = nil
             switch json["mode"] as? String {
             case "window":
                 if let id = json["id"] as? Int {
@@ -1059,7 +1114,9 @@ public final class RemoteSession: ObservableObject {
         case "monitors":
             handleMonitors(json)
         case "role":
-            // takeover で操作を引き継いだ
+            // takeover の前後で、古い入力経路の押下を新しい権限に持ち込まない。
+            releaseInputBoundary()
+            shortcutTarget = nil
             role = json["role"] as? String ?? "control"
             if let pad = json["pad"] as? Bool { padAvailable = pad }
             if role == "control" { show(notice: "操作を引き継ぎました") }
@@ -1072,6 +1129,7 @@ public final class RemoteSession: ObservableObject {
             show(notice: "「\(title)」を仮想画面に移動しました")
             requestWindows() // 一覧の「出ている場所」を、読み直す
         case "error":
+            switchingDisplay = false
             let message = (json["message"] as? String) ?? "サーバーでエラーが発生しました"
             if state == .connected {
                 show(notice: message)

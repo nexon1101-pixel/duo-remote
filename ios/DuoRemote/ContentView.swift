@@ -24,6 +24,7 @@ public struct ContentView: View {
 
 
     @AppStorage("pointerMode") private var pointerMode = PointerMode.direct
+    @AppStorage("coverPointerMode") private var coverPointerMode = PointerMode.trackpad
     @AppStorage(KeyCaptureView.commandAsControlKey) private var commandAsControl = false
     @AppStorage("quality") private var quality = VideoQuality.high
     @AppStorage("audioOn") private var audioOn = false
@@ -51,6 +52,7 @@ public struct ContentView: View {
     @State private var safeInsets = EdgeInsets()
 
     @State private var showingWindows = false
+    @State private var editingShortcuts = false
     @State private var showingMonitors = false
     @State private var showingSettings = false
     /// 確認中の電源の操作（shutdown、restart、sleep）
@@ -72,8 +74,9 @@ public struct ContentView: View {
     @AppStorage("dockWhenHalfOpen") private var dockWhenHalfOpen = true
     /// ゲームモード（上半分に映像、下半分に入力の板）
     @AppStorage("gameMode") private var gameMode = false
+    @AppStorage("gameModePad") private var gameControllerPane = true
     @AppStorage(ControllerKind.storageKey) private var controllerKind = ControllerKind.simple
-    @AppStorage(DockedInput.showKeysKey) private var dockShowKeys = true
+    @AppStorage(DockedInput.showKeysKey) private var dockShowKeys = false
     @AppStorage(DockedInput.showPadKey) private var dockShowPad = true
     /// アプリのキーボードを、普通の iPhone のキーボードのように下に固定する
     @AppStorage(OverlayKeyboard.colorKeysKey) private var colorKeys = true
@@ -103,6 +106,46 @@ public struct ContentView: View {
     }
 
     public var body: some View {
+        rootLifecycle
+            .onChange(of: quality) { _, newValue in session.setQuality(newValue) }
+            .onChange(of: edgeMargin) { _, _ in refitWindow() }
+            .onChange(of: virtualScale) { _, _ in refitWindow() }
+            .onReceive(NotificationCenter.default.publisher(for: .duoZoomChanged)) { note in
+                videoZoomed = note.userInfo?["zoomed"] as? Bool ?? false
+            }
+            .onChange(of: audioOn) { _, _ in session.setAudio(audioOn, mixWithOthers: audioMix) }
+            .onChange(of: audioMix) { _, _ in session.setAudio(audioOn, mixWithOthers: audioMix) }
+            .onChange(of: audioVolume) { _, value in session.setAudioVolume(value) }
+            .onChange(of: muteLocal) { _, value in session.setLocalMute(value) }
+            .onChange(of: session.audioFailures) { _, _ in audioOn = false }
+    }
+
+    private var rootLifecycle: some View {
+        rootScreen
+            .onChange(of: session.state) { _, _ in
+                updateIdleTimer()
+                updatePhysicalController()
+            }
+            .onChange(of: session.activeHost) { _, active in
+                guard let active else { return }
+                if active == host { lastHostIndex = 0 } else if active == hostRemote { lastHostIndex = 1 }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                switch phase {
+                case .background: session.enterBackground()
+                case .active:
+                    session.setUIInputSuspended(inputBlocked)
+                    session.becomeActive()
+                    updatePhysicalController()
+                case .inactive:
+                    session.setUIInputSuspended(true)
+                    updatePhysicalController()
+                @unknown default: break
+                }
+            }
+    }
+
+    private var rootScreen: some View {
         ZStack {
             if session.isConnectedOrReconnecting {
                 Color.black.ignoresSafeArea()
@@ -119,55 +162,42 @@ public struct ContentView: View {
             loadToken()
             updateIdleTimer()
             migrateDockMode()
+            session.setUIInputSuspended(inputBlocked || scenePhase != .active)
             updatePhysicalController()
         }
+        .onDisappear {
+            // DuoBoxのホームに戻っても接続は残る。隠れた入力面から送らない。
+            session.setUIInputSuspended(true)
+            PhysicalController.shared.configure(session: session, inUse: false)
+        }
         // 本物のコントローラは、ゲームパッドで、PC が対応しているときだけ、PC に送る
-        .onChange(of: controllerKind) { _, _ in updatePhysicalController() }
+        .onChange(of: controllerKind) { _, kind in
+            session.releaseInputBoundary()
+            if kind != .pad { session.sendPadOff() }
+            updatePhysicalController()
+        }
+        // ゲームを明示的に終了したときだけ仮想デバイスを外す。
+        // 外画面に閉じたり、ゲーム内でキーボードに一時切替したりしても外さない。
+        .onChange(of: gameMode) { _, enabled in
+            if !enabled {
+                session.releaseInputBoundary()
+                session.sendPadOff()
+            }
+            updatePhysicalController()
+        }
         .onChange(of: session.padAvailable) { _, _ in updatePhysicalController() }
         .onChange(of: session.padState) { _, _ in updatePhysicalController() }
         // トラックパッドを下部に固定にしたときは、そのまま出す（出し入れは、トラックパッドのボタンで）
         .onChange(of: padAtBottom) { _, atBottom in
             if atBottom { showTrackpad = true }
         }
-        // 接続中は、触らなくても画面がロックされないようにする
-        .onChange(of: session.state) { _, _ in
-            updateIdleTimer()
-            updatePhysicalController()
-        }
-        .onChange(of: session.activeHost) { _, active in
-            guard let active else { return }
-            if active == host { lastHostIndex = 0 } else if active == hostRemote { lastHostIndex = 1 }
-        }
-        // 裏に回ったら接続を閉じ、戻ったらつなぎ直す
-        .onChange(of: scenePhase) { _, phase in
-            switch phase {
-            case .background: session.enterBackground()
-            case .active: session.becomeActive()
-            default: break
-            }
-        }
-        .onChange(of: quality) { _, newValue in
-            session.setQuality(newValue)
-            // 画質で、音の形も変わる（低画質は、24000Hz のモノラル）。つなぎ直しのあと、あらためて頼まれる
-        }
-        .onChange(of: edgeMargin) { _, _ in refitWindow() }
-        // 仮想画面の大きさを変えたら、いま映している仮想画面を、新しい大きさで撮り直す
-        .onChange(of: virtualScale) { _, _ in refitWindow() }
-        .onReceive(NotificationCenter.default.publisher(for: .duoZoomChanged)) { note in
-            videoZoomed = note.userInfo?["zoomed"] as? Bool ?? false
-        }
-        .onChange(of: audioOn) { _, _ in session.setAudio(audioOn, mixWithOthers: audioMix) }
-        .onChange(of: audioMix) { _, _ in session.setAudio(audioOn, mixWithOthers: audioMix) }
-        .onChange(of: audioVolume) { _, value in session.setAudioVolume(value) }
-        .onChange(of: muteLocal) { _, value in session.setLocalMute(value) }
-        // 音を始められなかったら、スイッチをオフに戻す
-        .onChange(of: session.audioFailures) { _, _ in audioOn = false }
     }
 
     private func updatePhysicalController() {
         PhysicalController.shared.configure(
             session: session,
-            inUse: controllerKind == .pad && session.padUsable && session.state == .connected
+            inUse: activeGameMode && gameControllerPane && !inputBlocked && scenePhase == .active
+                && controllerKind == .pad && session.padUsable && session.state == .connected
         )
     }
 
@@ -175,118 +205,148 @@ public struct ContentView: View {
         UIApplication.shared.isIdleTimerDisabled = session.isConnectedOrReconnecting
     }
 
-    private var connectedView: some View {
-        // 映像は画面いっぱいに置いたままにして、iPhoneのキーボードは、その上に重ねる（映像を縮めない）。
-        // 入力の欄とボタンだけが、キーボードの上に出る
+    // 大きなSwiftUIの式を部品に分け、Xcodeでそれぞれを型検査できるようにする。
+    private var connectedCanvas: some View {
         ZStack(alignment: .bottom) {
-            VideoView(
-                renderer: session.renderer,
-                videoSize: session.videoSize,
-                pointerMode: pointerMode,
-                send: session.send
-            )
-            .padding(CGFloat(edgeMargin))
-            .ignoresSafeArea() // キーボードの分も含めて、動かさない
-            // 半開きのときは、折り目より上だけに映す。下部に固定したときは、設定によって、その上だけに映す
-            .frame(height: videoAreaHeight)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            remoteVideo
+            dockOverlay
+            latencyOverlay
+            floatingInputs
+            bottomControls
+        }
+    }
 
-            if let fold = dockedFold {
-                dockedPanel
-                    .padding(.horizontal, 10 + max(safeInsets.leading, safeInsets.trailing))
-                    .padding(.top, 8)
-                    .padding(.bottom, 8 + safeInsets.bottom)
-                    .frame(height: max(fullSize.height - fold.maxY, 0))
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+    private var remoteVideo: some View {
+        VideoView(
+            renderer: session.renderer,
+            videoSize: session.videoSize,
+            pointerMode: posture == .cover ? coverPointerMode : pointerMode,
+            send: session.send
+        )
+        .padding(CGFloat(edgeMargin))
+        .ignoresSafeArea() // キーボードの分も含めて、動かさない
+        // 半開きのときは、折り目より上だけに映す。下部に固定したときは、設定によって、その上だけに映す
+        .frame(height: videoAreaHeight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    @ViewBuilder
+    private var dockOverlay: some View {
+        if let fold = dockedFold {
+            dockedPanel
+                .padding(.horizontal, 10 + max(safeInsets.leading, safeInsets.trailing))
+                .padding(.top, 8)
+                .padding(.bottom, 8 + safeInsets.bottom)
+                .frame(height: max(fullSize.height - fold.maxY, 0))
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if landscapeGameOverlay {
+            GameModePanel(commonControls: AnyView(commonControls),
+                          landscapeOverlay: true)
+                .padding(.horizontal, 8 + max(safeInsets.leading, safeInsets.trailing))
+                .padding(.top, safeInsets.top + 8)
+                .padding(.bottom, safeInsets.bottom + 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var latencyOverlay: some View {
+        // 遅れは、メニューの中に置くと、数字が変わるたびに、メニューのスクロールが戻る。画面に出し続ける
+        if showLatency {
+            HStack(spacing: 6) {
+                LatencyBadge()
+                if session.audioOn { AudioMeterBar(width: 44) }
             }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(8)
+                .padding(.top, safeInsets.top)
+                .padding(.leading, safeInsets.leading)
+                .allowsHitTesting(false)
+        }
+    }
 
-            // 遅れは、メニューの中に置くと、数字が変わるたびに、メニューのスクロールが戻る。画面に出し続ける
-            if showLatency {
-                HStack(spacing: 6) {
-                    LatencyBadge()
-                    if session.audioOn { AudioMeterBar(width: 44) }
-                }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(8)
-                    .padding(.top, safeInsets.top)
-                    .padding(.leading, safeInsets.leading)
-                    .allowsHitTesting(false)
-            }
-
-            if showTrackpad && halfOpenFold == nil && !padAtBottom && !gameMode {
-                OverlayTrackpad(session: session, onClose: { showTrackpad = false }, onDock: { padAtBottom = true })
-                    .padding(.top, safeInsets.top)
-                    .padding(.leading, safeInsets.leading)
-                    .padding(.trailing, safeInsets.trailing)
-                    .padding(.bottom, floatingBottomInset)
-                    .transition(.opacity)
-            }
-
-            if inputMode == .overlay && halfOpenFold == nil && !keyboardAtBottom && !gameMode {
-                OverlayKeyboard(session: session, onClose: {
-                    if inputMode == .overlay { inputMode = .touch }
-                }, onDock: {
-                    keyboardAtBottom = true
-                })
+    @ViewBuilder
+    private var floatingInputs: some View {
+        if showTrackpad && dockedFold == nil && !padAtBottom && !activeGameMode {
+            OverlayTrackpad(session: session, onClose: { showTrackpad = false }, onDock: { padAtBottom = true })
                 .padding(.top, safeInsets.top)
                 .padding(.leading, safeInsets.leading)
                 .padding(.trailing, safeInsets.trailing)
                 .padding(.bottom, floatingBottomInset)
-            }
+                .transition(.opacity)
+        }
 
-            VStack(spacing: 0) {
-                if gameMode {
-                    // ゲームモードのボタンは、下の板の帯にある
-                    EmptyView()
-                } else if halfOpenFold != nil {
-                    // 半開きで、キーボードもトラックパッドもしまったときは、出し直すボタンだけを置く
-                    if dockedFold == nil {
-                        DockedInputRestoreButton()
-                            .padding(.bottom, 12 + safeInsets.bottom)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                } else {
-                    HStack(spacing: UIMetrics.spacing) {
-                        Spacer()
-                        windowsButton(compact: false)
-                        trackpadButton
-                        inputButton
-                    }
-                    .padding(UIMetrics.edgePadding)
-                    .padding(.trailing, safeInsets.trailing)
-                    // iPhoneのキーボードが出ているときは、映像がキーボードの上で終わるので、ホームの線の分は要らない
-                    .padding(.bottom, inputMode == .software || bottomKeys || bottomPad ? 0 : safeInsets.bottom)
-                    if inputMode == .software {
-                        SoftwareInputBar(refocus: refocus) {
-                            // キーボードが閉じられたら、タッチだけに戻す
-                            if inputMode == .software { inputMode = .touch }
+        if inputMode == .overlay && dockedFold == nil && !keyboardAtBottom && !activeGameMode {
+            OverlayKeyboard(session: session, onClose: {
+                if inputMode == .overlay { inputMode = .touch }
+            }, onDock: {
+                keyboardAtBottom = true
+            })
+            .padding(.top, safeInsets.top)
+            .padding(.leading, safeInsets.leading)
+            .padding(.trailing, safeInsets.trailing)
+            .padding(.bottom, floatingBottomInset)
+        }
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 0) {
+            if activeGameMode || dockedFold != nil {
+                EmptyView()
+            } else {
+                // どの姿勢でも同じ順の固定操作。外画面でもコントローラは出さない。
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        commonControls
+                        if inputMode != .software && normalDockEdge != nil && !dockShowKeys && !dockShowPad {
+                            DockedInputRestoreButton()
+                        } else {
+                            trackpadButton
+                            inputButton
                         }
-                    }
-                    if bottomKeys || bottomPad {
-                        BottomKeyboard(
-                            session: session,
-                            showKeys: bottomKeys,
-                            showPad: bottomPad,
-                            padHeight: min(max(fullSize.height * 0.18, 110), 170),
-                            maxKeysHeight: fullSize.height * (bottomPad ? 0.35 : 0.45),
-                            bottomInset: safeInsets.bottom,
-                            onUndock: { keyboardAtBottom = false },
-                            onUndockPad: { padAtBottom = false }
-                        )
-                        .background {
-                            GeometryReader { proxy in
-                                Color.clear.preference(key: DockHeightKey.self, value: proxy.size.height)
-                            }
-                        }
-                        .transition(.move(edge: .bottom))
                     }
                 }
+                .frame(height: UIMetrics.buttonHeight)
+                .padding(.horizontal, UIMetrics.edgePadding + max(safeInsets.leading, safeInsets.trailing))
+                .padding(.bottom, inputMode == .software || bottomKeys || bottomPad ? 0 : safeInsets.bottom)
+                if posture == .landscape && session.supportsAppShortcuts {
+                    AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
+                        .padding(.horizontal, 12 + max(safeInsets.leading, safeInsets.trailing))
+                }
+                if inputMode == .software && !editingShortcuts {
+                    SoftwareInputBar(refocus: refocus) {
+                        // キーボードが閉じられたら、タッチだけに戻す
+                        if inputMode == .software { inputMode = .touch }
+                    }
+                }
+                if bottomKeys || bottomPad {
+                    BottomKeyboard(
+                        session: session,
+                        showKeys: bottomKeys,
+                        showPad: bottomPad,
+                        padHeight: min(max(fullSize.height * 0.18, 110), 170),
+                        maxKeysHeight: fullSize.height * (bottomPad ? 0.35 : 0.45),
+                        bottomInset: safeInsets.bottom,
+                        onUndock: { keyboardAtBottom = false },
+                        onUndockPad: { padAtBottom = false }
+                    )
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: DockHeightKey.self, value: proxy.size.height)
+                        }
+                    }
+                    .transition(.move(edge: .bottom))
+                }
             }
-            .animation(.spring(duration: 0.35), value: inputMode)
-            .animation(.spring(duration: 0.35), value: keyboardAtBottom)
-            .animation(.spring(duration: 0.35), value: bottomPad)
         }
+        .animation(.spring(duration: 0.35), value: inputMode)
+        .animation(.spring(duration: 0.35), value: keyboardAtBottom)
+        .animation(.spring(duration: 0.35), value: bottomPad)
+    }
+
+    private var measuredCanvas: some View {
+        connectedCanvas
         // 画面の端までは使う。キーボードが出たときだけ、入力の欄がその上に上がる
         .ignoresSafeArea(.container)
         .background {
@@ -295,12 +355,35 @@ public struct ContentView: View {
         }
         .animation(.spring(duration: 0.4), value: dockedFold)
         .animation(.spring(duration: 0.35), value: videoAreaHeight)
-        .onChange(of: dockedFold) { _, _ in refitWindow() }
+        .onChange(of: dockedFold) { _, _ in session.releaseInputBoundary(); refitWindow() }
         .onChange(of: videoAreaHeight) { _, _ in refitWindow() }
+        .onChange(of: posture) { _, _ in session.releaseInputBoundary(); updatePhysicalController() }
+        .onChange(of: activeGameMode) { _, _ in session.releaseInputBoundary(); updatePhysicalController() }
+        .onChange(of: gameControllerPane) { _, _ in session.releaseInputBoundary(); updatePhysicalController() }
+    }
+
+    private var inputBoundaries: some View {
+        measuredCanvas
+        .onChange(of: dockShowKeys) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: dockShowPad) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: showTrackpad) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: padAtBottom) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: keyboardAtBottom) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: pointerMode) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: coverPointerMode) { _, _ in session.releaseInputBoundary() }
+        .onChange(of: inputBlocked) { _, blocked in
+            session.setUIInputSuspended(blocked || scenePhase != .active)
+            updatePhysicalController()
+            refocus += 1
+        }
         .onPreferenceChange(DockHeightKey.self) { dockedBottomHeight = $0 }
+    }
+
+    private var measuredInputs: some View {
+        inputBoundaries
         .background {
             HardwareKeyView(
-                isActive: inputMode == .hardware && !showingWindows,
+                isActive: inputMode == .hardware && !inputBlocked,
                 refocus: refocus,
                 session: session
             )
@@ -314,6 +397,7 @@ public struct ContentView: View {
                         safeInsets = proxy.safeAreaInsets
                     }
                     .onChange(of: proxy.size) { _, size in
+                        session.releaseInputBoundary()
                         fullSize = size
                         refitWindow()
                     }
@@ -321,10 +405,10 @@ public struct ContentView: View {
             }
             .ignoresSafeArea()
         }
-        .overlay(alignment: .topTrailing) {
-            // 半開きで、下の画面に帯が出ているときは、メニューは、その帯にある
-            if dockedFold == nil { menu() }
-        }
+    }
+
+    private var statusCanvas: some View {
+        measuredInputs
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 if let notice = session.notice {
@@ -369,13 +453,19 @@ public struct ContentView: View {
                 .padding(.horizontal, 32)
                 .padding(.vertical, 24)
                 .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
                 .transition(.scale(scale: 0.9).combined(with: .opacity))
             }
         }
         .animation(.spring(duration: 0.35), value: session.notice)
         .animation(.spring(duration: 0.35), value: session.isViewer)
         .animation(.spring(duration: 0.35), value: session.state)
-        .sheet(isPresented: $showingWindows, onDismiss: { refocus += 1 }) {
+    }
+
+    private var presentedCanvas: some View {
+        statusCanvas
+        .sheet(isPresented: windowSheet, onDismiss: { refocus += 1 }) {
             WindowPicker(fitSize: fitSize)
         }
         .sheet(isPresented: $showingMonitors, onDismiss: { refocus += 1 }) {
@@ -387,25 +477,43 @@ public struct ContentView: View {
                 virtualAspect: fitSize.height > 0 ? Double(fitSize.width / fitSize.height) : 0
             )
         }
-        .confirmationDialog(
+    }
+
+    private var powerCanvas: some View {
+        presentedCanvas
+            .confirmationDialog(
             powerTitle,
             isPresented: Binding(get: { pendingPower != nil }, set: { if !$0 { pendingPower = nil } }),
             titleVisibility: .visible
         ) {
-            if let action = pendingPower {
-                Button(powerLabel(action)) { session.power(action) }
-                if action != "sleep" {
-                    Button("強制的に\(powerLabel(action))", role: .destructive) {
-                        session.power(action, force: true)
-                    }
+            powerActions
+        } message: {
+            powerWarning
+        }
+    }
+
+    @ViewBuilder
+    private var powerActions: some View {
+        if let action = pendingPower {
+            Button(powerLabel(action)) { session.power(action) }
+            if action != "sleep" {
+                Button("強制的に\(powerLabel(action))", role: .destructive) {
+                    session.power(action, force: true)
                 }
             }
-            Button("キャンセル", role: .cancel) {}
-        } message: {
-            if pendingPower != nil && pendingPower != "sleep" {
-                Text("保存していない作業があると、アプリが止めることがあります。強制的に実行すると、保存していない内容は失われます。")
-            }
         }
+        Button("キャンセル", role: .cancel) {}
+    }
+
+    @ViewBuilder
+    private var powerWarning: some View {
+        if pendingPower != nil && pendingPower != "sleep" {
+            Text("保存していない作業があると、アプリが止めることがあります。強制的に実行すると、保存していない内容は失われます。")
+        }
+    }
+
+    private var connectedView: some View {
+        powerCanvas
         .fileSendPickers(
             photosShown: $showingPhotoPicker,
             filesShown: $showingFileImporter,
@@ -413,10 +521,16 @@ public struct ContentView: View {
         )
         .onAppear {
             inputMode = GCKeyboard.coalesced != nil ? .hardware : .touch
+            session.setUIInputSuspended(inputBlocked || scenePhase != .active)
         }
         .onChange(of: inputMode) { _, mode in
+            session.releaseInputBoundary()
             // メニューで選んだキーボードを、右下のボタンで出すものにする
             if mode == .software || mode == .overlay { keyboardKind = mode }
+            if mode == .overlay && normalDockEdge != nil && !activeGameMode {
+                dockShowKeys = true
+                dockShowPad = false
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in
             inputMode = .hardware
@@ -457,39 +571,86 @@ public struct ContentView: View {
     /// 設定がオンなら、固定した部分より上
     private var videoAreaHeight: CGFloat? {
         if let fold = dockedFold { return fold.minY }
-        guard videoAboveDock, !gameMode, halfOpenFold == nil, bottomKeys || bottomPad, dockedBottomHeight > 0 else {
+        if inputMode == .software, !activeGameMode, let edge = normalDockEdge { return edge.minY }
+        guard videoAboveDock, !activeGameMode, normalDockEdge == nil, bottomKeys || bottomPad, dockedBottomHeight > 0 else {
             return nil
         }
         return max(fullSize.height - dockedBottomHeight, 1)
     }
 
-    /// 半開きで、下の画面を入力に使うときの、折り目の位置。そうでなければ nil
-    private var halfOpenFold: CGRect? {
-        guard dockWhenHalfOpen, fold.isTabletop, let rect = fold.fold, rect.minY > 0 else { return nil }
-        return rect
+    private var posture: DuoPosture {
+        .resolve(closed: fold.posture == .closed, tabletop: fold.isTabletop,
+                 width: fullSize.width, height: fullSize.height)
     }
 
-    /// 下の画面（半開き）か下半分（ゲームモード）に入力の板を出すときの、映像と板の境目。
-    /// 半開きなら折り目の位置。ゲームモードで半開きでなければ、画面の高さの半分（高さ 0 の線）。
-    /// 半開きで、キーボードとトラックパッドを両方しまっていれば nil（映像を画面いっぱいに出す）
+    /// 外画面ではゲーム配置を表示しない。内画面へ戻れば選んでいたモードのまま。
+    private var activeGameMode: Bool { gameMode && posture.supportsGameLayout }
+    private var landscapeGameOverlay: Bool { activeGameMode && gameControllerPane && posture == .landscape }
+
+    private var inputBlocked: Bool {
+        session.state != .connected || session.isViewer
+            || showingWindows || showingMonitors || showingSettings || editingShortcuts
+            || showingPhotoPicker || showingFileImporter || pendingPower != nil
+    }
+
+    /// 半開きは実際の折り目を使用し、縦持ちは画面幅に合う安定した上段を設ける。
+    private var normalDockEdge: CGRect? {
+        if posture == .tabletop, dockWhenHalfOpen, let rect = fold.fold, rect.minY > 0 { return rect }
+        if let top = posture.portraitSplit(width: fullSize.width, height: fullSize.height) {
+            return CGRect(x: 0, y: top, width: fullSize.width, height: 0)
+        }
+        return nil
+    }
+
+    /// 一覧が開いているときも上画面を残す。閉じれば従来選択していた操作面へ戻る。
+    private var inlinePickerEdge: CGRect? {
+        if posture == .tabletop, let rect = fold.fold, rect.minY > 0 { return rect }
+        return normalDockEdge
+    }
+
+    private var inlineWindowPicker: Bool {
+        showingWindows && inlinePickerEdge != nil
+    }
+
+    private var windowSheet: Binding<Bool> {
+        Binding(get: { showingWindows && !inlineWindowPicker },
+                set: { visible in if visible || !inlineWindowPicker { showingWindows = visible } })
+    }
+
     private var dockedFold: CGRect? {
-        if gameMode {
-            if let rect = halfOpenFold { return rect }
+        if inlineWindowPicker { return inlinePickerEdge }
+        if activeGameMode {
+            if landscapeGameOverlay { return nil }
+            if posture == .tabletop, let rect = fold.fold, rect.minY > 0 { return rect }
             guard fullSize.height > 0 else { return nil }
             return CGRect(x: 0, y: fullSize.height / 2, width: fullSize.width, height: 0)
         }
-        guard dockShowKeys || dockShowPad else { return nil }
-        return halfOpenFold
+        guard inputMode != .software, dockShowKeys || dockShowPad else { return nil }
+        return normalDockEdge
     }
 
-    /// 下の板。ゲームモードならゲームモードの板、そうでなければ半開きの入力
     @ViewBuilder
     private var dockedPanel: some View {
-        if gameMode {
-            GameModePanel(menuButton: AnyView(menu(compact: true)), windowsButton: AnyView(windowsButton(compact: true)))
+        if inlineWindowPicker {
+            WindowPicker(fitSize: fitSize, onClose: { showingWindows = false })
+                .clipShape(RoundedRectangle(cornerRadius: UIMetrics.panelRadius))
+        } else if activeGameMode {
+            GameModePanel(commonControls: AnyView(commonControls), landscapeOverlay: false)
         } else {
-            DockedInput(menuButton: AnyView(menu(compact: true)), windowsButton: AnyView(windowsButton(compact: true)))
+            DockedInput(commonControls: AnyView(commonControls), shortcutStrip: AnyView(
+                Group {
+                    if session.supportsAppShortcuts {
+                        AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
+                    }
+                }
+            ))
         }
+    }
+
+    private func shortcutEditing(_ editing: Bool) {
+        editingShortcuts = editing
+        session.setUIInputSuspended(inputBlocked || scenePhase != .active)
+        updatePhysicalController()
     }
 
     /// この端末の、いまの画面の大きさ（実機が報告する値）。折りたたみの開閉や回転で変わる
@@ -514,47 +675,54 @@ public struct ContentView: View {
         }
     }
 
-    /// ウィンドウの切り替えのボタン。一覧を開くボタンと、1つ前のウィンドウに戻るボタン（戻れるときだけ出る）。
-    /// 切り替えは何度もするので、メニューの奥ではなく、すぐ押せる所に置く。
-    /// compact: 半開きの下の画面の帯に置く、背の低い形
-    @ViewBuilder
-    private func windowsButton(compact: Bool) -> some View {
-        let tint: Color = session.viewMode == .window || session.viewMode == .desktop ? .accentColor : .white
-        HStack(spacing: UIMetrics.spacing) {
-            if videoZoomed {
-                Button {
-                    NotificationCenter.default.post(name: .duoResetZoom, object: nil)
-                } label: {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .modifier(BarButtonLabel(tint: .accentColor, compact: compact))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("拡大を戻す")
-                .transition(.scale.combined(with: .opacity))
-            }
-            if let previous = session.previousWindow, previous.id != session.currentWindow?.id {
-                Button {
-                    WindowPicker.open(previous, session: session, fitSize: fitSize)
-                } label: {
-                    Image(systemName: "arrow.triangle.swap")
-                        .modifier(BarButtonLabel(tint: .white, compact: compact))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("前のウィンドウに切り替え: \(previous.title)")
-                .transition(.scale.combined(with: .opacity))
-            }
+    /// 固定操作は常に同じ順。アプリ連動の列とは分け、前面が変わっても位置を動かさない。
+    private var commonControls: some View {
+        HStack(spacing: 6) {
             Button {
-                session.requestWindows()
-                showingWindows = true
+                openWindows()
             } label: {
                 Image(systemName: "macwindow.on.rectangle")
-                    .modifier(BarButtonLabel(tint: tint, compact: compact))
+                    .modifier(BarButtonLabel(tint: session.viewMode == .window || session.viewMode == .desktop ? .accentColor : .white, compact: true))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("ウィンドウを選択")
+            Button {
+                if let previous = session.previousWindow {
+                    WindowPicker.open(previous, session: session, fitSize: fitSize)
+                }
+            } label: {
+                Image(systemName: "arrow.triangle.swap")
+                    .modifier(BarButtonLabel(tint: .white, compact: true))
+            }
+            .buttonStyle(.plain)
+            .disabled(session.previousWindow == nil || session.previousWindow?.id == session.currentWindow?.id)
+            .accessibilityLabel("前のウィンドウに切り替え")
+            Button {
+                session.releaseInputBoundary()
+                session.requestMonitors()
+                showingMonitors = true
+            } label: {
+                Image(systemName: "display.2")
+                    .modifier(BarButtonLabel(tint: session.viewMode == .monitor ? .accentColor : .white, compact: true))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("モニターを選択")
+            Button {
+                audioOn.toggle()
+            } label: {
+                Image(systemName: session.audioOn ? "speaker.wave.2.fill" : "speaker.slash")
+                    .modifier(BarButtonLabel(tint: session.audioOn ? .accentColor : .white, compact: true))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(session.audioOn ? "PC の音声を停止" : "PC の音声を再生")
+            menu(compact: true)
         }
-        .animation(.spring(duration: 0.3), value: session.previousWindow?.id)
-        .animation(.spring(duration: 0.3), value: videoZoomed)
+    }
+
+    private func openWindows() {
+        session.setUIInputSuspended(true)
+        session.requestWindows()
+        showingWindows = true
     }
 
     /// トラックパッドを出す・しまうボタン（重ねて出す形）
@@ -640,12 +808,15 @@ public struct ContentView: View {
     private func menu(compact: Bool = false) -> some View {
         Menu {
             if let onExitToHome {
-                Button("ホームへ戻る", systemImage: "house") { onExitToHome() }
+                Button("ホームへ戻る", systemImage: "house") {
+                    session.setUIInputSuspended(true)
+                    PhysicalController.shared.configure(session: session, inUse: false)
+                    onExitToHome()
+                }
                 Divider()
             }
             Button("ウィンドウを選択", systemImage: "macwindow") {
-                session.requestWindows()
-                showingWindows = true
+                openWindows()
             }
             Button("モニターを選択", systemImage: "display.2") {
                 session.requestMonitors()
@@ -655,7 +826,9 @@ public struct ContentView: View {
                 Button("仮想画面を表示", systemImage: "rectangle.on.rectangle") {
                     session.showDesktop(fit: fitSize)
                 }
-                Button("移動したウィンドウを元に戻す", systemImage: "arrow.uturn.backward") {
+            }
+            if session.virtualAvailable || session.supportsAppShortcuts {
+                Button("変更したウィンドウを元に戻す", systemImage: "arrow.uturn.backward") {
                     session.restoreWindows()
                 }
             }
@@ -693,6 +866,13 @@ public struct ContentView: View {
             }
             Toggle("PC のスピーカーを消音", systemImage: "speaker.slash.circle", isOn: $muteLocal)
             Toggle("ゲームモード", systemImage: "gamecontroller", isOn: $gameMode)
+                .disabled(posture == .cover)
+            if posture == .cover {
+                Picker("外画面のポインタ", selection: $coverPointerMode) {
+                    Text("トラックパッド").tag(PointerMode.trackpad)
+                    Text("直接タッチ").tag(PointerMode.direct)
+                }
+            }
             Menu("入力方法", systemImage: "keyboard") {
                 Picker("入力方法", selection: $inputMode) {
                     ForEach(InputMode.allCases) { mode in
@@ -955,14 +1135,14 @@ private struct LatencyBadgeContent: View {
 /// 右下の丸いボタン（ウィンドウ、トラックパッド、キーボード）の見た目をそろえる。高さ 44、最低の幅 52
 struct BarButtonLabel: ViewModifier {
     var tint: Color
-    /// 半開きの下の画面の帯に置く、背の低い形（高さ 34）
+    /// 半開きの下の画面の帯に置く、帯のガラスボタン（高さ44）
     var compact = false
 
     func body(content: Content) -> some View {
         content
             .font(.body.weight(.semibold))
             .padding(.horizontal, compact ? 14 : 16)
-            .frame(minWidth: compact ? 0 : 52, minHeight: compact ? UIMetrics.compactButtonHeight : UIMetrics.buttonHeight)
+            .frame(minWidth: compact ? 44 : 52, minHeight: compact ? UIMetrics.compactButtonHeight : UIMetrics.buttonHeight)
             .foregroundStyle(tint)
             .glass(in: Capsule(), interactive: true)
             .contentShape(Capsule())

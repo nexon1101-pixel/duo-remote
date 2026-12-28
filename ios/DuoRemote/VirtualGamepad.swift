@@ -55,7 +55,7 @@ struct VirtualGamepadView: UIViewRepresentable {
 
 /// 2本のスティック、十字、A B X Y、LB RB、LT RT、Start、Back、L3、R3 を描いて、タッチを受け取る。
 /// 何本の指でも同時に触れる。指が離れたとき、画面の外に出たとき、見えなくなったとき、アプリが裏に回ったときは、
-/// 全部離した状態（スティックは 0）を送り、仮想のゲームパッドを取り外す
+/// 全部離した状態（スティックは 0）を送り、仮想のゲームパッドは接続したままにする
 final class VirtualGamepadUIView: UIView {
     weak var session: RemoteSession?
     var hapticsOn = true
@@ -132,6 +132,8 @@ final class VirtualGamepadUIView: UIView {
     private var touchMasks: [ObjectIdentifier: Int] = [:]
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
+    private var activeTouches: Set<ObjectIdentifier> = []
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
@@ -145,6 +147,10 @@ final class VirtualGamepadUIView: UIView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(appInactive),
             name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appInactive),
+            name: .duoInputBoundary, object: nil
         )
     }
 
@@ -464,9 +470,11 @@ final class VirtualGamepadUIView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard isEnabledForTouch else { return }
         let before = heldMask
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            activeTouches.insert(id)
             let p = touch.location(in: self)
             if let side = stickToStart(at: p) {
                 var s = StickState()
@@ -481,9 +489,13 @@ final class VirtualGamepadUIView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard isEnabledForTouch else { return }
         let before = heldMask
+        var processed = false
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            guard activeTouches.contains(id) else { continue }
+            processed = true
             let p = touch.location(in: self)
             if let side = stickSide(of: id) {
                 updateStick(side, at: p)
@@ -492,20 +504,23 @@ final class VirtualGamepadUIView: UIView {
                 setMask(id, bounds.contains(p) ? mask(at: p) : 0)
             }
         }
-        changed(from: before)
+        if processed { changed(from: before) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         let before = heldMask
+        var processed = false
         for touch in touches {
             let id = ObjectIdentifier(touch)
+            guard activeTouches.remove(id) != nil else { continue }
+            processed = true
             if let side = stickSide(of: id) {
                 // 離したら 0 に戻す
                 if side == .left { leftStick = StickState() } else { rightStick = StickState() }
             }
             setMask(id, 0)
         }
-        changed(from: before)
+        if processed { changed(from: before) }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -534,14 +549,15 @@ final class VirtualGamepadUIView: UIView {
         )
     }
 
-    /// 触っている分を全部離す。全部 0 の状態を送り、仮想のゲームパッドを取り外す。
+    /// 触っている分を全部離す。既存デバイスを中立状態にする（取り外さない）。
     /// 見えなくなったときや、アプリが裏に回ったとき、種類を替えたときに呼ぶ
     func releaseAll() {
+        let wasActive = !activeTouches.isEmpty || leftStick.touch != nil || rightStick.touch != nil || !touchMasks.isEmpty
+        activeTouches.removeAll()
         leftStick = StickState()
         rightStick = StickState()
         touchMasks.removeAll()
-        session?.sendPad(buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0)
-        session?.sendPadOff()
+        if wasActive { session?.neutralizePad() }
         setNeedsDisplay()
     }
 }

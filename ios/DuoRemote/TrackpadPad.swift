@@ -18,6 +18,7 @@ struct TrackpadPad: View {
     let send: @MainActor ([String: Any]) -> Void
     /// クリックの場所を、どこに置くか
     var zones: ClickZoneLayout = .bottom
+    @State private var inputRevision = 0
 
     /// 下に置くときの、パッド全体に対する高さの割合と、高さの下限（ポイント）
     private static let zoneFraction: CGFloat = 0.3
@@ -57,7 +58,9 @@ struct TrackpadPad: View {
                     }
                 }
             }
+            .id(inputRevision)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .duoInputBoundary)) { _ in inputRevision += 1 }
         .clipShape(shape)
         .contentShape(shape)
     }
@@ -94,6 +97,7 @@ private struct ScrollStrip: View {
 
     @State private var sent: CGFloat = 0 // 送り済みのホイール量（wheelSubdivisions 単位）
     @State private var active = false
+    @State private var cancelledDrag = false
     @State private var keepTask: Task<Void, Never>?
     @State private var inertiaTask: Task<Void, Never>?
     /// 指を止めたままにしたとき、進み続ける向き（指を下に動かしたときが 1、上に動かしたときが -1）
@@ -131,6 +135,7 @@ private struct ScrollStrip: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
+                    guard !cancelledDrag else { return }
                     stopInertia()
                     active = true
                     // 指の速さを記録する。少し間があいたときは、その前の動きでまとめて求める
@@ -164,6 +169,7 @@ private struct ScrollStrip: View {
                     send(["t": "scroll", "dx": 0.0, "dy": Double(delta / TouchInput.wheelSubdivisions)])
                 }
                 .onEnded { value in
+                    if cancelledDrag { cancelledDrag = false; return }
                     stopKeep()
                     active = false
                     sent = 0
@@ -179,6 +185,17 @@ private struct ScrollStrip: View {
                     startInertia(velocity: velocity)
                 }
         )
+        .onReceive(NotificationCenter.default.publisher(for: .duoInputBoundary)) { _ in
+            cancelledDrag = cancelledDrag || active
+            active = false
+            sent = 0
+            keepDirection = 0
+            sampleTime = nil
+            sampleTranslation = 0
+            sampleVelocity = 0
+            stopKeep()
+            stopInertia()
+        }
         .onDisappear {
             stopKeep()
             stopInertia()
@@ -270,6 +287,7 @@ private struct ClickZone: View {
     let send: @MainActor ([String: Any]) -> Void
 
     @State private var pressed = false
+    @State private var cancelledPress = false
     private let haptics = UIImpactFeedbackGenerator(style: .light)
 
     var body: some View {
@@ -287,17 +305,25 @@ private struct ClickZone: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
-                        guard !pressed else { return }
+                        guard !pressed, !cancelledPress else { return }
                         pressed = true
                         haptics.impactOccurred()
                         send(["t": "button", "b": button, "d": "down"])
                     }
                     .onEnded { _ in
+                        if cancelledPress { cancelledPress = false; return }
                         guard pressed else { return }
                         pressed = false
                         send(["t": "button", "b": button, "d": "up"])
                     }
             )
+            .onReceive(NotificationCenter.default.publisher(for: .duoInputBoundary)) { _ in
+                cancelledPress = cancelledPress || pressed
+                if pressed {
+                    pressed = false
+                    send(["t": "button", "b": button, "d": "up"])
+                }
+            }
             .onDisappear {
                 // 押したまま消えたときに、PCのボタンが押されたままにならないようにする
                 guard pressed else { return }
@@ -387,6 +413,8 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
 
     func install(on view: UIView) {
         self.view = view
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelInputBoundary),
+                                               name: .duoInputBoundary, object: nil)
         view.isMultipleTouchEnabled = true
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
@@ -477,7 +505,19 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
     /// 消えるときに、押したままのものを離す
     func releaseHeld() {
         stopInertia()
+        if dragging { sendButton("left", down: false) }
+        dragging = false
         releaseControl()
+    }
+
+    @objc private func cancelInputBoundary() {
+        releaseHeld()
+        for recognizer in view?.gestureRecognizers ?? [] where recognizer.isEnabled {
+            recognizer.isEnabled = false
+            recognizer.isEnabled = true
+        }
+        pinching = false
+        stopInertia()
     }
 
     // MARK: - タップと長押し
