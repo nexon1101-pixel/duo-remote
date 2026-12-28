@@ -76,8 +76,16 @@ public struct ContentView: View {
     @AppStorage("gameMode") private var gameMode = false
     @AppStorage("gameModePad") private var gameControllerPane = true
     @AppStorage(ControllerKind.storageKey) private var controllerKind = ControllerKind.simple
-    @AppStorage(DockedInput.showKeysKey) private var dockShowKeys = false
-    @AppStorage(DockedInput.showPadKey) private var dockShowPad = true
+    /// 下の段の入力面の表示状態。縦持ちと半開きで別々に覚える（DockPanelKeys）
+    @AppStorage(DockPanelKeys.tabletop.keys) private var tabletopShowKeys = false
+    @AppStorage(DockPanelKeys.tabletop.pad) private var tabletopShowPad = true
+    @AppStorage(DockPanelKeys.portrait.keys) private var portraitShowKeys = false
+    @AppStorage(DockPanelKeys.portrait.pad) private var portraitShowPad = true
+    /// 横持ちと外画面で、映像を触ったら下の操作バーを隠す
+    @AppStorage(Self.autoHideControlsKey) private var autoHideControls = true
+    static let autoHideControlsKey = "autoHideControls"
+    /// 操作バーを隠しているか（隠したあとは、右下の小さいボタンで戻す）
+    @State private var controlsHidden = false
     /// アプリのキーボードを、普通の iPhone のキーボードのように下に固定する
     @AppStorage(OverlayKeyboard.colorKeysKey) private var colorKeys = true
     /// キーボードを下部に固定するか（false ならフロート）
@@ -86,6 +94,22 @@ public struct ContentView: View {
     @AppStorage(OverlayKeyboard.padAtBottomKey) private var padAtBottom = false
     /// 前の版の、3つから選ぶ置き方の設定。一度だけ、2つの設定に引き継ぐ
     @AppStorage("overlayDockMode") private var legacyDockMode = ""
+
+    /// 今の姿勢の、下の段のキーボードを出すか
+    private var dockShowKeys: Bool {
+        get { posture == .portrait ? portraitShowKeys : tabletopShowKeys }
+        nonmutating set {
+            if posture == .portrait { portraitShowKeys = newValue } else { tabletopShowKeys = newValue }
+        }
+    }
+
+    /// 今の姿勢の、下の段のトラックパッドを出すか
+    private var dockShowPad: Bool {
+        get { posture == .portrait ? portraitShowPad : tabletopShowPad }
+        nonmutating set {
+            if posture == .portrait { portraitShowPad = newValue } else { tabletopShowPad = newValue }
+        }
+    }
 
     /// 下部に固定したキーボードを出すか
     private var bottomKeys: Bool { inputMode == .overlay && keyboardAtBottom }
@@ -125,6 +149,7 @@ public struct ContentView: View {
             .onChange(of: session.state) { _, _ in
                 updateIdleTimer()
                 updatePhysicalController()
+                controlsHidden = false
             }
             .onChange(of: session.activeHost) { _, active in
                 guard let active else { return }
@@ -294,25 +319,32 @@ public struct ContentView: View {
         VStack(spacing: 0) {
             if activeGameMode || dockedFold != nil {
                 EmptyView()
+            } else if hideControlsNow {
+                showControlsButton
             } else {
                 // どの姿勢でも同じ順の固定操作。外画面でもコントローラは出さない。
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        commonControls
-                        if inputMode != .software && normalDockEdge != nil && !dockShowKeys && !dockShowPad {
-                            DockedInputRestoreButton()
-                        } else {
-                            trackpadButton
-                            inputButton
-                        }
+                // 横持ちで幅があるときは、ショートカット帯を同じ列に並べ、映像に重なる段を1つにする
+                if landscapeShortcuts && fullSize.width >= Self.oneRowWidth {
+                    HStack(spacing: 8) {
+                        barItems
+                            .fixedSize()
+                        AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }
-                .frame(height: UIMetrics.buttonHeight)
-                .padding(.horizontal, UIMetrics.edgePadding + max(safeInsets.leading, safeInsets.trailing))
-                .padding(.bottom, inputMode == .software || bottomKeys || bottomPad ? 0 : safeInsets.bottom)
-                if posture == .landscape && session.supportsAppShortcuts {
-                    AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
-                        .padding(.horizontal, 12 + max(safeInsets.leading, safeInsets.trailing))
+                    .frame(height: UIMetrics.buttonHeight)
+                    .padding(.horizontal, UIMetrics.edgePadding + max(safeInsets.leading, safeInsets.trailing))
+                    .padding(.bottom, inputMode == .software || bottomKeys || bottomPad ? 0 : safeInsets.bottom)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        barItems
+                    }
+                    .frame(height: UIMetrics.buttonHeight)
+                    .padding(.horizontal, UIMetrics.edgePadding + max(safeInsets.leading, safeInsets.trailing))
+                    .padding(.bottom, inputMode == .software || bottomKeys || bottomPad ? 0 : safeInsets.bottom)
+                    if landscapeShortcuts {
+                        AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
+                            .padding(.horizontal, 12 + max(safeInsets.leading, safeInsets.trailing))
+                    }
                 }
                 if inputMode == .software && !editingShortcuts {
                     SoftwareInputBar(refocus: refocus) {
@@ -343,6 +375,56 @@ public struct ContentView: View {
         .animation(.spring(duration: 0.35), value: inputMode)
         .animation(.spring(duration: 0.35), value: keyboardAtBottom)
         .animation(.spring(duration: 0.35), value: bottomPad)
+        .animation(.spring(duration: 0.3), value: hideControlsNow)
+    }
+
+    /// 横持ちの操作バーで、ショートカット帯を1列に並べる幅の下限（ポイント）
+    private static let oneRowWidth: CGFloat = 700
+
+    private var landscapeShortcuts: Bool {
+        posture == .landscape && session.supportsAppShortcuts
+    }
+
+    /// 操作バーの中身。どの姿勢でも同じ順
+    private var barItems: some View {
+        HStack(spacing: 6) {
+            commonControls
+            if inputMode != .software && normalDockEdge != nil && !dockShowKeys && !dockShowPad {
+                DockedInputRestoreButton(keys: posture.dockPanelKeys)
+            } else {
+                trackpadButton
+                inputButton
+            }
+        }
+    }
+
+    /// 操作バーを隠してよい場面か。横持ちと外画面で、文字入力や下部に固定した入力面を使っていないとき
+    private var canAutoHideControls: Bool {
+        autoHideControls && posture.autoHidesControls && !activeGameMode && dockedFold == nil
+            && inputMode != .software && !bottomKeys && !bottomPad && session.state == .connected
+    }
+
+    private var hideControlsNow: Bool { controlsHidden && canAutoHideControls }
+
+    /// 操作バーを隠しているときの、戻すボタン。タスクバーの真ん中を避けて右下の角に小さく置く
+    private var showControlsButton: some View {
+        Button {
+            controlsHidden = false
+        } label: {
+            Image(systemName: "chevron.compact.up")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 52, height: 28)
+                .glass(in: Capsule(), interactive: true)
+                .frame(minWidth: 60, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("操作バーを表示")
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.trailing, UIMetrics.edgePadding + safeInsets.trailing)
+        .padding(.bottom, max(safeInsets.bottom, 4))
+        .transition(.opacity)
     }
 
     private var measuredCanvas: some View {
@@ -357,7 +439,14 @@ public struct ContentView: View {
         .animation(.spring(duration: 0.35), value: videoAreaHeight)
         .onChange(of: dockedFold) { _, _ in session.releaseInputBoundary(); refitWindow() }
         .onChange(of: videoAreaHeight) { _, _ in refitWindow() }
-        .onChange(of: posture) { _, _ in session.releaseInputBoundary(); updatePhysicalController() }
+        .onChange(of: posture) { _, _ in
+            session.releaseInputBoundary()
+            updatePhysicalController()
+            controlsHidden = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .duoVideoTouched)) { _ in
+            if canAutoHideControls && !controlsHidden { controlsHidden = true }
+        }
         .onChange(of: activeGameMode) { _, _ in session.releaseInputBoundary(); updatePhysicalController() }
         .onChange(of: gameControllerPane) { _, _ in session.releaseInputBoundary(); updatePhysicalController() }
     }
@@ -452,7 +541,7 @@ public struct ContentView: View {
                 }
                 .padding(.horizontal, 32)
                 .padding(.vertical, 24)
-                .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .transition(.scale(scale: 0.9).combined(with: .opacity))
@@ -528,8 +617,9 @@ public struct ContentView: View {
             // メニューで選んだキーボードを、右下のボタンで出すものにする
             if mode == .software || mode == .overlay { keyboardKind = mode }
             if mode == .overlay && normalDockEdge != nil && !activeGameMode {
-                dockShowKeys = true
-                dockShowPad = false
+                let next = DockPanels.showingKeyboard(keys: dockShowKeys, pad: dockShowPad)
+                dockShowKeys = next.keys
+                dockShowPad = next.pad
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in
@@ -643,7 +733,9 @@ public struct ContentView: View {
                         AppShortcutStrip(session: session, onEditingChange: shortcutEditing)
                     }
                 }
-            ))
+            ), keys: posture.dockPanelKeys)
+            // 縦持ちと半開きで覚える場所が違うので、姿勢が変わったら作り直す
+            .id(posture.dockPanelKeys.keys)
         }
     }
 
@@ -980,7 +1072,7 @@ public struct ContentView: View {
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
-                        .glass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), tint: .red)
+                        .glass(in: RoundedRectangle(cornerRadius: UIMetrics.cardRadius, style: .continuous), tint: .red)
                         .transition(.opacity)
                 }
 
@@ -1039,7 +1131,7 @@ public struct ContentView: View {
                 content()
             }
             .padding(16)
-            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
         }
     }
 

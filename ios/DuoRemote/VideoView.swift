@@ -221,6 +221,8 @@ final class VideoContainerView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         touchInput.stopInertia()
+        // 映像を触り始めたことを知らせる。横持ちと外画面では、これで下の操作バーを隠す
+        NotificationCenter.default.post(name: .duoVideoTouched, object: nil)
         super.touchesBegan(touches, with: event)
     }
 }
@@ -243,4 +245,7 @@ extension Notification.Name {
 
     /// 映像を、拡大・縮小する頼み（userInfo の "factor": 今の大きさに掛ける倍率）。トラックパッドのピンチが送る
     static let duoZoomVideo = Notification.Name("duoZoomVideo")
+
+    /// 映像を指で触り始めた知らせ。操作バーを自動で隠すのに使う
+    static let duoVideoTouched = Notification.Name("duoVideoTouched")
 }

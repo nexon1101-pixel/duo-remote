@@ -268,7 +268,7 @@ struct SoftwareInputBar: View {
                 .padding(.horizontal, 8)
         }
         .padding(.vertical, 8)
-        .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
         // 画面の端から少し浮かせる
         .padding(.horizontal, 8)
         .padding(.bottom, 4)

@@ -28,6 +28,7 @@ struct SettingsView: View {
     @AppStorage(OverlayKeyboard.colorKeysKey) private var colorKeys = true
     @AppStorage(OverlayKeyboard.hapticsKey) private var keyHaptics = true
     @AppStorage("dockWhenHalfOpen") private var dockWhenHalfOpen = true
+    @AppStorage(ContentView.autoHideControlsKey) private var autoHideControls = true
     @AppStorage("gameMode") private var gameMode = false
     @AppStorage("controllerPreset") private var controllerPreset = ControllerPreset.arrows
     @AppStorage(ControllerKind.storageKey) private var controllerKind = ControllerKind.simple
@@ -109,8 +110,11 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("半開き時に下の画面へキーボードを表示", isOn: $dockWhenHalfOpen)
+                    Toggle("横持ちと外画面で操作バーを自動で隠す", isOn: $autoHideControls)
                 } header: {
                     Text("Duo")
+                } footer: {
+                    Text("映像を触ると、下の操作バーを隠します。右下の小さいボタンで、また表示します。")
                 }
 
                 Section {

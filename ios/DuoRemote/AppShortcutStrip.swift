@@ -8,6 +8,8 @@ struct AppShortcutStrip: View {
     var onEditingChange: (Bool) -> Void
     @AppStorage(AppShortcutProfiles.storageKey) private var data = Data()
     @State private var editing: ShortcutTarget?
+    /// ボタンの見た目の高さ。押せる範囲は 44 にする
+    private static let chipHeight: CGFloat = 36
 
     private func enabled(_ target: ShortcutTarget) -> Bool {
         session.shortcutTarget == target && target.permits(connected: session.state == .connected,
@@ -16,18 +18,34 @@ struct AppShortcutStrip: View {
     }
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             if let target = session.shortcutTarget {
+                let on = enabled(target)
                 ScrollView(.horizontal) {
-                    HStack(spacing: 5) {
-                        Text(target.label).font(.caption2).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(target.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .lineLimit(1)
+                            .padding(.leading, 4)
                         ForEach(AppShortcutProfiles.load(data).actions(for: target.appID, fallback: Shortcut.presets(for: target))) { item in
                             Button {
                                 guard enabled(target), editing == nil else { return }
                                 session.sendAppShortcut(item.chord, to: target)
                             } label: {
-                                Label(item.title, systemImage: item.icon).lineLimit(1)
-                            }.disabled(!enabled(target))
+                                Label(item.title, systemImage: item.icon)
+                                    .lineLimit(1)
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: Self.chipHeight)
+                                    .glass(in: Capsule(), interactive: true)
+                                    .contentShape(Capsule())
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!on)
+                            .opacity(on ? 1 : 0.4)
                         }
                     }.id(target) // Cancel outstanding taps if the foreground window changes.
                 }.scrollIndicators(.hidden)
@@ -35,16 +53,20 @@ struct AppShortcutStrip: View {
                     guard enabled(target) else { return }
                     onEditingChange(true)
                     editing = target
-                } label: { Image(systemName: "slider.horizontal.3").frame(minWidth: 44, minHeight: 44) }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .glassCircle(size: Self.chipHeight)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.plain)
                 .accessibilityLabel("このアプリのショートカットを編集")
-                .disabled(!enabled(target))
+                .disabled(!on)
+                .opacity(on ? 1 : 0.4)
             } else {
                 Text("アプリ別ショートカットを利用できません")
-                    .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    .font(.caption).foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .font(.caption)
-        .buttonStyle(.bordered)
         .frame(height: 44)
         .sheet(item: $editing, onDismiss: { onEditingChange(false) }) { captured in
             AppShortcutEditor(target: captured) // Captured identity is never silently retargeted.

@@ -132,7 +132,7 @@ private struct ManualTab: View {
                 }
             }
             .padding(16)
-            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
 
             Button {
                 let cleanedToken = ContentView.cleaned(token)
@@ -279,7 +279,7 @@ private struct UpSnapTab: View {
                 }
             }
             .padding(16)
-            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
 
             Button {
                 Task { await login() }
@@ -391,7 +391,7 @@ private struct UpSnapTab: View {
                 }
                 .padding(16)
             }
-            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
 
             if let message {
                 Label(message, systemImage: "exclamationmark.triangle.fill")
