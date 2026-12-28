@@ -13,11 +13,14 @@ import UIKit
 ///   押したまま、パッドを別の指で動かすと、ドラッグになる。場所は、使い方で変える（ClickZoneLayout）
 ///   - 半開きの下の画面: 左端が左ボタン、右端が右ボタン（両手の親指で持つ形に合わせる）
 ///   - 重ねて出す形: パッドの下の3割を、左半分と右半分に分ける
+///   - 半開きの下の画面（左右に分けた形）: パッドの下の低い帯を、左半分と右半分に分ける
 struct TrackpadPad: View {
     /// 制御メッセージを送る（RemoteSession.send と同じ形）
     let send: @MainActor ([String: Any]) -> Void
     /// クリックの場所を、どこに置くか
     var zones: ClickZoneLayout = .bottom
+    /// 映像の大きさ（縦の動きを直すのに使う）。分からないときは 16:9 とする
+    var videoSize: CGSize = .zero
     @State private var inputRevision = 0
 
     /// 下に置くときの、パッド全体に対する高さの割合と、高さの下限（ポイント）
@@ -26,6 +29,8 @@ struct TrackpadPad: View {
     /// 左右の端に置くときの、パッド全体に対する幅の割合と、幅の下限（ポイント）
     private static let sideFraction: CGFloat = 0.2
     private static let sideMinWidth: CGFloat = 56
+    /// bottomBand のときの、下のクリックの帯の高さ（ポイント）
+    private static let bandHeight: CGFloat = 44
     /// スクロールの帯の幅（ポイント）
     private static let scrollStripWidth: CGFloat = 40
 
@@ -40,6 +45,13 @@ struct TrackpadPad: View {
                 switch zones {
                 case .bottom:
                     let zone = min(max(proxy.size.height * Self.zoneFraction, Self.zoneMinHeight), proxy.size.height * 0.5)
+                    VStack(spacing: 0) {
+                        movePad.frame(height: proxy.size.height - zone)
+                        ClickZones(send: send)
+                            .frame(height: zone)
+                    }
+                case .bottomBand:
+                    let zone = min(Self.bandHeight, proxy.size.height * 0.3)
                     VStack(spacing: 0) {
                         movePad.frame(height: proxy.size.height - zone)
                         ClickZones(send: send)
@@ -68,7 +80,7 @@ struct TrackpadPad: View {
     /// カーソルを動かす部分（タッチを受け取る面）。面そのものがパッドなので、大きな絵は置かない
     private var movePad: some View {
         HStack(spacing: 0) {
-            TrackpadSurface(send: send)
+            TrackpadSurface(send: send, videoSize: videoSize)
             // 右端は、1本指でスクロールする細い帯。2本指のスクロールが難しい、小さいパッドでも使える
             divider(vertical: true)
             ScrollStrip(send: send)
@@ -255,6 +267,8 @@ enum ClickZoneLayout {
     case bottom
     /// パッドの左端と右端
     case sides
+    /// パッドの下の、低い帯（44）を、左半分と右半分に分ける。パッドが縦に長いとき、動かす面を広く残す
+    case bottomBand
 }
 
 /// パッドの下の、左右のクリックの場所。文字は出さず、薄い線で分ける。押している間は、薄く光る
@@ -336,6 +350,8 @@ private struct ClickZone: View {
 /// タッチを受け取る UIView。見た目は持たない
 private struct TrackpadSurface: UIViewRepresentable {
     let send: @MainActor ([String: Any]) -> Void
+    /// 映像の大きさ。縦の動きを、横と同じ長さにそろえるのに使う
+    var videoSize: CGSize = .zero
 
     func makeCoordinator() -> TrackpadCoordinator {
         TrackpadCoordinator()
@@ -345,12 +361,14 @@ private struct TrackpadSurface: UIViewRepresentable {
         let view = UIView()
         view.backgroundColor = .clear
         context.coordinator.send = send
+        context.coordinator.videoAspect = PointerMotion.aspect(width: Double(videoSize.width), height: Double(videoSize.height))
         context.coordinator.install(on: view)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.send = send
+        context.coordinator.videoAspect = PointerMotion.aspect(width: Double(videoSize.width), height: Double(videoSize.height))
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: TrackpadCoordinator) {
@@ -369,16 +387,8 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
     private static let pinchStart: CGFloat = 0.06
     private static let vkControl = 0x11
 
-    /// パッドの幅のこの倍数を、「表示している範囲の幅」1として割合にする。
-    /// 2.5 にすると、ゆっくり動かしたとき、パッドの端から端で画面の幅の0.4ほど動く
-    static let referenceWidthFactor: CGFloat = 2.5
     /// 映像の縦横の比（高さ÷幅）。縦の動きの割合を、横と同じ長さの動きになるよう直すのに使う
-    static let videoAspect: CGFloat = 9.0 / 16.0
-    /// 加速の倍率の範囲と、加速が始まる速さ・倍率が上限になる速さ（ポイント／秒）
-    static let minGain: CGFloat = 1
-    static let maxGain: CGFloat = 2.5
-    static let gainStartSpeed: CGFloat = 200
-    static let gainFullSpeed: CGFloat = 2000
+    var videoAspect: Double = PointerMotion.fallbackAspect
     /// 長押しでドラッグを始めるまでの時間（秒）
     static let dragHoldDuration: TimeInterval = 0.35
 
@@ -389,8 +399,8 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
 
     // 1本指の動き
     private var lastMoveTranslation = CGPoint.zero
-    private var lastMoveTime: TimeInterval = 0
-    private var smoothedSpeed: CGFloat = 0
+    /// 指の動きをカーソルの動きにする。スペース長押しと同じ動き方にする（PointerMotion）
+    private var motion = PointerMotion()
     // ドラッグ（長押ししてから動かす）
     private var dragging = false
     private var lastPressLocation = CGPoint.zero
@@ -545,8 +555,7 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
         case .began:
             haptics.impactOccurred()
             lastPressLocation = location
-            lastMoveTime = ProcessInfo.processInfo.systemUptime
-            smoothedSpeed = 0
+            motion.reset(at: ProcessInfo.processInfo.systemUptime)
             dragging = true
             sendButton("left", down: true)
         case .changed:
@@ -570,8 +579,7 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
         case .began:
             stopInertia()
             lastMoveTranslation = .zero
-            lastMoveTime = ProcessInfo.processInfo.systemUptime
-            smoothedSpeed = 0
+            motion.reset(at: ProcessInfo.processInfo.systemUptime)
             fallthrough
         case .changed:
             moveCursor(by: CGPoint(x: t.x - lastMoveTranslation.x, y: t.y - lastMoveTranslation.y))
@@ -581,26 +589,15 @@ final class TrackpadCoordinator: NSObject, UIGestureRecognizerDelegate {
         }
     }
 
-    /// カーソルを、指の動きの分だけ動かす。速いほど多めに動かす
+    /// カーソルを、指の動きの分だけ動かす。速いほど多めに動かす。速さの設定も掛ける
     private func moveCursor(by delta: CGPoint) {
-        guard let view, view.bounds.width > 0 else { return }
-
-        // 指の速さ（ポイント／秒）を、少しならして求める
-        let now = ProcessInfo.processInfo.systemUptime
-        let dt = max(now - lastMoveTime, 1.0 / 240)
-        lastMoveTime = now
-        let instant = hypot(delta.x, delta.y) / CGFloat(dt)
-        smoothedSpeed = smoothedSpeed * 0.6 + instant * 0.4
-
-        let ramp = (smoothedSpeed - Self.gainStartSpeed) / (Self.gainFullSpeed - Self.gainStartSpeed)
-        let gain = Self.minGain + (Self.maxGain - Self.minGain) * min(max(ramp, 0), 1)
-
-        // 表示している範囲の幅・高さを1とした割合で送る
-        let reference = view.bounds.width * Self.referenceWidthFactor
-        let dx = delta.x * gain / reference
-        let dy = delta.y * gain / (reference * Self.videoAspect)
-        guard dx != 0 || dy != 0 else { return }
-        send(["t": "move_rel", "dx": Double(dx), "dy": Double(dy)])
+        guard view != nil else { return }
+        let speed = UserDefaults.standard.double(forKey: PointerMotion.speedKey)
+        let step = motion.step(dx: Double(delta.x), dy: Double(delta.y),
+                               time: ProcessInfo.processInfo.systemUptime,
+                               speed: speed, aspect: videoAspect)
+        guard step.dx != 0 || step.dy != 0 else { return }
+        send(["t": "move_rel", "dx": step.dx, "dy": step.dy])
     }
 
     // MARK: - 2本指（スクロール）

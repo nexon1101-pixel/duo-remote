@@ -54,3 +54,48 @@ enum DockPanels {
         (true, pad)
     }
 }
+
+/// 半開き・縦持ちの下の段の並べ方（左右に分ける形）。
+/// - パッドだけ: 左にパッド、右にショートカットと開いているウィンドウ
+/// - キーボードだけ: 上にキーボード、下にショートカットと開いているウィンドウ
+/// - 両方: 上にキーボード、下の左にパッド、下の右にショートカット
+enum DockArrangement: Equatable {
+    case padWithSide
+    case keysAboveCards
+    case keysAbovePad
+    case hidden
+
+    static func resolve(keys: Bool, pad: Bool) -> DockArrangement {
+        switch (keys, pad) {
+        case (true, true): .keysAbovePad
+        case (true, false): .keysAboveCards
+        case (false, true): .padWithSide
+        case (false, false): .hidden
+        }
+    }
+
+    /// 右の列（ショートカットと開いているウィンドウ）の幅。下の段の幅の 36% を、190〜260 に収める
+    static func sideWidth(totalWidth: Double) -> Double {
+        min(max(totalWidth * 0.36, 190), 260)
+    }
+
+    /// キーボードを上に置くときの大きさと、その下に残る高さ。
+    /// キーボードは幅いっぱいを基本にし、下に minLower を残せないときは、幅を狭めて背を低くする（真ん中に置く）。
+    /// - ratio: キーボードの、幅1に対する高さ
+    /// - stretch: 下に余りがあるとき、キーの縦を伸ばしてよい倍率（キーボードだけのとき）
+    static func keyboardSplit(width: Double, height: Double, ratio: Double, inset: Double,
+                              spacing: Double, minLower: Double, stretch: Double = 1)
+        -> (keysWidth: Double, keysHeight: Double, lower: Double) {
+        guard width > inset, height > inset, ratio > 0 else { return (0, 0, max(height, 0)) }
+        var keysWidth = width - inset
+        var keysHeight = keysWidth * ratio
+        let room = height - inset - spacing - minLower
+        if keysHeight > room {
+            keysHeight = max(room, 0)
+            keysWidth = keysHeight / ratio
+        } else if stretch > 1 {
+            keysHeight = min(keysHeight * stretch, room)
+        }
+        return (keysWidth, keysHeight, max(height - keysHeight - inset - spacing, 0))
+    }
+}

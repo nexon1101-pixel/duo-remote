@@ -37,7 +37,7 @@ struct OverlayTrackpad: View {
 
             VStack(spacing: 0) {
                 bar(size: size, area: area)
-                TrackpadPad(send: session.send)
+                TrackpadPad(send: session.send, videoSize: session.videoSize)
                     .padding(.horizontal, 6)
                     .padding(.bottom, 6)
             }

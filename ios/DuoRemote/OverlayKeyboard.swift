@@ -190,7 +190,7 @@ struct BottomKeyboard: View {
                     .padding(.horizontal, 6)
             }
             if showPad {
-                TrackpadPad(send: session.send, zones: .sides)
+                TrackpadPad(send: session.send, zones: .sides, videoSize: session.videoSize)
                     .frame(height: padHeight)
                     .overlay(alignment: .topTrailing) {
                         // 浮かせて、動かせるようにするボタン
@@ -264,6 +264,8 @@ final class OverlayKeysUIView: UIView {
     private var spacePad = SpacePadGesture<ObjectIdentifier>()
     private var spaceHold: Task<Void, Never>?
     private var scrollRemainder = CGPoint.zero
+    /// スペース長押し中のカーソルの動き。トラックパッドと同じ動き方・同じ速さの設定にする
+    private var pointerMotion = PointerMotion()
     private var laidOutSize = CGSize.zero
     private static let spaceScan = 0x39
     /// PC の IME の状態（あ / A のキーに出す）。変わったら描き直す
@@ -502,6 +504,7 @@ final class OverlayKeysUIView: UIView {
     }
 
     private func showSpacePad() {
+        pointerMotion.reset()
         if hapticsOn { haptic.impactOccurred() }
         setNeedsDisplay()
     }
@@ -529,6 +532,7 @@ final class OverlayKeysUIView: UIView {
                     showSpacePad()
                 }
                 scrollRemainder = .zero
+                pointerMotion.reset()
                 continue
             }
             guard let pos = key(at: touch.location(in: self)) else { continue }
@@ -571,10 +575,13 @@ final class OverlayKeysUIView: UIView {
               session.state == .connected, !session.isViewer, bounds.width > 0 else { return }
         switch motion {
         case .move(let d):
-            let width = Double(bounds.width * TrackpadCoordinator.referenceWidthFactor)
             let size = session.videoSize
-            let aspect = size.width > 0 && size.height > 0 ? size.height / size.width : TrackpadCoordinator.videoAspect
-            session.send(["t": "move_rel", "dx": d.x / width, "dy": d.y / (width * Double(aspect))])
+            let time = touches.map(\.timestamp).max() ?? ProcessInfo.processInfo.systemUptime
+            let step = pointerMotion.step(dx: d.x, dy: d.y, time: time,
+                                          speed: UserDefaults.standard.double(forKey: PointerMotion.speedKey),
+                                          aspect: PointerMotion.aspect(width: Double(size.width), height: Double(size.height)))
+            guard step.dx != 0 || step.dy != 0 else { return }
+            session.send(["t": "move_rel", "dx": step.dx, "dy": step.dy])
         case .scroll(let d):
             let scale = TouchInput.wheelSubdivisions / TouchInput.pointsPerWheelStep
             scrollRemainder.x -= CGFloat(d.x) * scale
@@ -600,6 +607,7 @@ final class OverlayKeysUIView: UIView {
             if result != .ordinary {
                 touchKeys.removeValue(forKey: id)
                 scrollRemainder = .zero
+                pointerMotion.reset()
                 if result == .tapSpace { emitSpaceTap() }
                 continue
             }
@@ -711,6 +719,7 @@ final class OverlayKeysUIView: UIView {
         spaceHold = nil
         spacePad.reset()
         scrollRemainder = .zero
+        pointerMotion.reset()
         lastTap.removeAll()
         for (_, pressed) in touchScans {
             pressed.repeating.cancel()

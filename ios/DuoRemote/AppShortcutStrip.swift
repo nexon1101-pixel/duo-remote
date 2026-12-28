@@ -17,7 +17,30 @@ struct AppShortcutStrip: View {
             selectedWindowID: session.currentWindow?.id)
     }
 
+    /// nil のときは、横に1列に並べる（帯）。数を渡すと、その列数で縦に並べたカード（半開きの下の段の右の列など）にする
+    var columns: Int? = nil
+
     var body: some View {
+        Group {
+            if let columns {
+                card(columns: columns)
+            } else {
+                strip
+            }
+        }
+        .sheet(item: $editing, onDismiss: { onEditingChange(false) }) { captured in
+            AppShortcutEditor(target: captured) // Captured identity is never silently retargeted.
+        }
+        .onDisappear {
+            if editing != nil { editing = nil; onEditingChange(false) }
+        }
+    }
+
+    private func actions(for target: ShortcutTarget) -> [AppShortcutAction] {
+        AppShortcutProfiles.load(data).actions(for: target.appID, fallback: Shortcut.presets(for: target))
+    }
+
+    private var strip: some View {
         HStack(spacing: 6) {
             if let target = session.shortcutTarget {
                 let on = enabled(target)
@@ -28,7 +51,7 @@ struct AppShortcutStrip: View {
                             .foregroundStyle(.white.opacity(0.6))
                             .lineLimit(1)
                             .padding(.leading, 4)
-                        ForEach(AppShortcutProfiles.load(data).actions(for: target.appID, fallback: Shortcut.presets(for: target))) { item in
+                        ForEach(actions(for: target)) { item in
                             Button {
                                 guard enabled(target), editing == nil else { return }
                                 session.sendAppShortcut(item.chord, to: target)
@@ -49,31 +72,83 @@ struct AppShortcutStrip: View {
                         }
                     }.id(target) // Cancel outstanding taps if the foreground window changes.
                 }.scrollIndicators(.hidden)
-                Button {
-                    guard enabled(target) else { return }
-                    onEditingChange(true)
-                    editing = target
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .glassCircle(size: Self.chipHeight)
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("このアプリのショートカットを編集")
-                .disabled(!on)
-                .opacity(on ? 1 : 0.4)
+                editButton(target, on: on)
             } else {
-                Text("アプリ別ショートカットを利用できません")
-                    .font(.caption).foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, alignment: .leading)
+                unavailable
             }
         }
         .frame(height: 44)
-        .sheet(item: $editing, onDismiss: { onEditingChange(false) }) { captured in
-            AppShortcutEditor(target: captured) // Captured identity is never silently retargeted.
+    }
+
+    /// カードの形。上にアプリの名前と編集ボタン、その下にボタンを数列で並べる。入りきらないときは縦に送る
+    private func card(columns: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let target = session.shortcutTarget {
+                let on = enabled(target)
+                HStack(spacing: 6) {
+                    Text(target.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    editButton(target, on: on, size: 30)
+                }
+                .padding(.leading, 6)
+                ScrollView(.vertical) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: max(columns, 1)), spacing: 6) {
+                        ForEach(actions(for: target)) { item in
+                            Button {
+                                guard enabled(target), editing == nil else { return }
+                                session.sendAppShortcut(item.chord, to: target)
+                            } label: {
+                                Label(item.title, systemImage: item.icon)
+                                    .labelStyle(.titleAndIcon)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: UIMetrics.cardRadius, style: .continuous))
+                                    .contentShape(RoundedRectangle(cornerRadius: UIMetrics.cardRadius, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!on)
+                            .opacity(on ? 1 : 0.4)
+                        }
+                    }
+                    .id(target) // Cancel outstanding taps if the foreground window changes.
+                }
+                .scrollIndicators(.hidden)
+            } else {
+                unavailable
+                Spacer(minLength: 0)
+            }
         }
-        .onDisappear {
-            if editing != nil { editing = nil; onEditingChange(false) }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .glass(in: RoundedRectangle(cornerRadius: UIMetrics.panelRadius, style: .continuous))
+    }
+
+    private func editButton(_ target: ShortcutTarget, on: Bool, size: CGFloat = 36) -> some View {
+        Button {
+            guard enabled(target) else { return }
+            onEditingChange(true)
+            editing = target
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .glassCircle(size: size)
+                .frame(minWidth: 44, minHeight: 44)
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("このアプリのショートカットを編集")
+        .disabled(!on)
+        .opacity(on ? 1 : 0.4)
+    }
+
+    private var unavailable: some View {
+        Text("アプリ別ショートカットを利用できません")
+            .font(.caption).foregroundStyle(.white.opacity(0.6)).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
