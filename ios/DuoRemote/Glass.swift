@@ -117,3 +117,41 @@ struct BarIconButton: View {
         .accessibilityLabel(label)
     }
 }
+
+/// 関係するボタンを、1本のガラスの帯にまとめる（ウィンドウとモニター、音声とメニュー、入力の出し入れ、など）。
+/// ボタンを1つずつ丸で囲むより、まとまりが見て分かり、帯の数も減る
+struct BarGroup<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 0) { content }
+            .padding(.horizontal, 3)
+            .frame(height: UIMetrics.buttonHeight)
+            .glass(in: Capsule())
+    }
+}
+
+/// BarGroup の中のアイコン。選んでいる（出している）ときは、色を付けた下地を敷く
+struct BarGroupIcon: ViewModifier {
+    var active = false
+    var enabled = true
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 17, weight: .medium))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(active ? Color.accentColor : Color.white)
+            .padding(.horizontal, 10)
+            .frame(minWidth: 40, minHeight: 36)
+            .background {
+                if active { Capsule().fill(Color.accentColor.opacity(0.22)) }
+            }
+            .frame(minWidth: 44, minHeight: UIMetrics.buttonHeight)
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.35)
+    }
+}

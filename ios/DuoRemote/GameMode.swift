@@ -43,6 +43,8 @@ struct GameModePanel: View {
     let commonControls: AnyView
     /// 横持ちでは中央の映像を残して、左右の操作部だけを重ねる。
     var landscapeOverlay = false
+    /// 半開きの折り目の帯の高さ。上の帯をこの高さで置く。帯がないときは 0
+    var hingeHeight: CGFloat = 0
 
     private static let toolbarHeight: CGFloat = UIMetrics.compactButtonHeight
     /// キーボードの周りの余白（上下左右の 6 ずつ）
@@ -51,6 +53,7 @@ struct GameModePanel: View {
     var body: some View {
         VStack(spacing: 8) {
             toolbar
+                .frame(height: max(hingeHeight, Self.toolbarHeight))
             GeometryReader { proxy in
                 content(in: proxy.size)
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
@@ -195,8 +198,10 @@ struct GameModePanel: View {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 6) {
             commonControls
-            ForEach(GameModePane.allCases) { item in
-                paneButton(item)
+            BarGroup {
+                ForEach(GameModePane.allCases) { item in
+                    paneButton(item)
+                }
             }
             Button {
                 gameMode = false
@@ -255,8 +260,7 @@ struct GameModePanel: View {
             toggle(item)
         } label: {
             Image(systemName: item.systemImage)
-                .frame(width: 48, height: Self.toolbarHeight)
-                .glass(in: Capsule(), tint: isOn(item) ? .accentColor : nil, interactive: true)
+                .modifier(BarGroupIcon(active: isOn(item)))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.label)

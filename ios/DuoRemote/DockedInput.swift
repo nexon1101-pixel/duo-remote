@@ -18,9 +18,13 @@ struct DockedInput: View {
     let commonControls: AnyView
     let shortcutStrip: AnyView
 
-    init(commonControls: AnyView, shortcutStrip: AnyView, keys: DockPanelKeys) {
+    /// 半開きの折り目の帯の高さ。上の帯をこの高さで置き、折り目の曲がった所を空けない。帯がないときは 0
+    let hingeHeight: CGFloat
+
+    init(commonControls: AnyView, shortcutStrip: AnyView, keys: DockPanelKeys, hingeHeight: CGFloat = 0) {
         self.commonControls = commonControls
         self.shortcutStrip = shortcutStrip
+        self.hingeHeight = hingeHeight
         _showKeys = AppStorage(wrappedValue: false, keys.keys)
         _showPad = AppStorage(wrappedValue: true, keys.pad)
     }
@@ -40,6 +44,9 @@ struct DockedInput: View {
     /// キーボードだけのとき、キーの縦を、自然な形から伸ばしてよい倍率
     private static let maxStretch: CGFloat = 1.3
 
+    /// 上の帯の高さ。半開きでは折り目の帯に合わせる
+    private var headerHeight: CGFloat { max(hingeHeight, Self.toolbarHeight) }
+
     var body: some View {
         GeometryReader { outer in
             VStack(spacing: 8) {
@@ -51,11 +58,12 @@ struct DockedInput: View {
                         shortcutStrip
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(height: Self.toolbarHeight)
+                    .frame(height: headerHeight)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.white)
                 } else {
                     toolbar
+                        .frame(height: headerHeight)
                     shortcutStrip
                 }
                 GeometryReader { proxy in
@@ -127,32 +135,32 @@ struct DockedInput: View {
     }
 
     private var toolbarItems: some View {
-          HStack(spacing: 6) {
+        HStack(spacing: 8) {
             commonControls
-            toggle(systemImage: "keyboard", isOn: $showKeys, label: "キーボード")
-            toggle(systemImage: "rectangle.and.hand.point.up.left", isOn: $showPad, label: "トラックパッド")
-            Button {
-                session.toggleIME()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "globe")
-                    Text(session.imeOn == true ? "あ" : "A").font(.callout.bold())
+            // 入力面の出し入れと、IME、全部しまうボタンを、1本の帯にまとめる
+            BarGroup {
+                toggle(systemImage: "keyboard", isOn: $showKeys, label: "キーボード")
+                toggle(systemImage: "rectangle.and.hand.point.up.left", isOn: $showPad, label: "トラックパッド")
+                Button {
+                    session.toggleIME()
+                } label: {
+                    Text(session.imeOn == true ? "あ" : "A")
+                        .font(.body.bold())
+                        .modifier(BarGroupIcon(active: session.imeOn == true))
                 }
-                .padding(.horizontal, 14)
-                .frame(height: Self.toolbarHeight)
-                .glass(in: Capsule(), tint: session.imeOn == true ? .accentColor : nil, interactive: true)
+                .buttonStyle(.plain)
+                .accessibilityLabel("日本語入力の切り替え")
+                Button {
+                    showKeys = false
+                    showPad = false
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .modifier(BarGroupIcon())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("キーボードとトラックパッドを隠す")
             }
-            .buttonStyle(.plain)
-            Button {
-                showKeys = false
-                showPad = false
-            } label: {
-                Image(systemName: "chevron.down")
-                    .glassCircle(size: Self.toolbarHeight)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("キーボードとトラックパッドを隠す")
-          }
+        }
     }
 
     private func toggle(systemImage: String, isOn: Binding<Bool>, label: String) -> some View {
@@ -168,8 +176,7 @@ struct DockedInput: View {
             }
         } label: {
             Image(systemName: systemImage)
-                .frame(width: 48, height: Self.toolbarHeight)
-                .glass(in: Capsule(), tint: isOn.wrappedValue ? .accentColor : nil, interactive: true)
+                .modifier(BarGroupIcon(active: isOn.wrappedValue))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
